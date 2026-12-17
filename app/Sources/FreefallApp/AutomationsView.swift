@@ -31,11 +31,37 @@ struct AutomationSnapshot {
         var description: String
         var id: String { name }
     }
+    struct SkillItem: Identifiable, Codable {
+        var key: String
+        var app: String
+        var intent: String
+        var strategy: String
+        var success_count: Int
+        var id: String { key }
+    }
+    struct ForgedToolItem: Identifiable, Codable {
+        var name: String
+        var description: String
+        var runs: Int
+        var id: String { name }
+    }
+    struct CouncilItem: Identifiable {
+        var id: String
+        var goal: String
+        var status: String
+        var verdict: String
+    }
 
     var triggers: [TriggerItem] = []
     var plans: [PlanItem] = []
     var drafts: [DraftItem] = []
     var macros: [MacroItem] = []
+    var skills: [SkillItem] = []
+    var forgedTools: [ForgedToolItem] = []
+    var councilRuns: [CouncilItem] = []
+    var memoryEntities: Int = 0
+    var memoryEpisodes: Int = 0
+    var improveRatePct: Double = 100.0
     var policy: [String: String] = [:]
 }
 
@@ -52,6 +78,8 @@ final class AutomationsModel: ObservableObject {
         ("sandbox_write", "Sandbox Python / CSV / PDF output"),
         ("draft_send", "Open approved email drafts"),
         ("mcp_mutating", "External MCP tool actions"),
+        ("tool_forge", "Synthesize & test custom tools"),
+        ("council_run", "Multi-agent Research Council"),
     ]
     static let policyTiers = ["auto_allow", "batch_confirm", "always_ask"]
 
@@ -154,6 +182,8 @@ final class AutomationsModel: ObservableObject {
         "sandbox_write": "batch_confirm",
         "draft_send": "always_ask",
         "mcp_mutating": "always_ask",
+        "tool_forge": "batch_confirm",
+        "council_run": "auto_allow",
     ]
 
     private static func load(from dir: URL) -> AutomationSnapshot {
@@ -171,6 +201,19 @@ final class AutomationsModel: ObservableObject {
            let items = try? JSONDecoder().decode([AutomationSnapshot.MacroItem].self, from: d) {
             snap.macros = items
         }
+        if let d = try? Data(contentsOf: dir.appendingPathComponent("skills_cache.json")),
+           let items = try? JSONDecoder().decode([AutomationSnapshot.SkillItem].self, from: d) {
+            snap.skills = items
+        }
+        if let d = try? Data(contentsOf: dir.appendingPathComponent("forged_tools/manifest.json")),
+           let items = try? JSONDecoder().decode([AutomationSnapshot.ForgedToolItem].self, from: d) {
+            snap.forgedTools = items
+        }
+        if let d = try? Data(contentsOf: dir.appendingPathComponent("improvement_traces.json")),
+           let traces = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]], !traces.isEmpty {
+            let okCount = traces.filter { ($0["kind"] as? String) == "success" }.count
+            snap.improveRatePct = (Double(okCount) / Double(traces.count)) * 100.0
+        }
         if let d = try? Data(contentsOf: dir.appendingPathComponent("autonomy.json")),
            let pol = try? JSONSerialization.jsonObject(with: d) as? [String: String] {
             for (k, v) in pol { snap.policy[k] = v }
@@ -185,6 +228,18 @@ final class AutomationsModel: ObservableObject {
                       let nodes = obj["nodes"] as? [[String: Any]] else { continue }
                 let done = nodes.filter { ($0["status"] as? String) == "done" }.count
                 snap.plans.append(.init(id: id, goal: goal, status: (obj["status"] as? String) ?? "active", done: done, total: nodes.count))
+            }
+            for url in files where url.lastPathComponent.hasPrefix("council_") && url.pathExtension == "json" {
+                guard let d = try? Data(contentsOf: url),
+                      let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                      let id = obj["id"] as? String,
+                      let goal = obj["goal"] as? String else { continue }
+                snap.councilRuns.append(.init(
+                    id: id,
+                    goal: goal,
+                    status: (obj["status"] as? String) ?? "done",
+                    verdict: (obj["skeptic_verdict"] as? String) ?? ""
+                ))
             }
         }
         return snap
@@ -242,6 +297,30 @@ struct AutomationsView: View {
                             Spacer()
                             Button("Approve") { approvingDraft = d }.buttonStyle(SecondaryButton())
                             Button("Discard") { model.discardDraft(d.id) }.buttonStyle(LinkButton())
+                        }
+                    }
+                }
+            }
+            Section(header: FormHeader("Superbrain Intelligence")) {
+                LabeledContent("Compiled UI Skills") {
+                    Text("\(model.snapshot.skills.count)").font(T.mono).foregroundStyle(P.ink2)
+                }
+                LabeledContent("Self-Tested Forged Tools") {
+                    Text("\(model.snapshot.forgedTools.count)").font(T.mono).foregroundStyle(P.ink2)
+                }
+                LabeledContent("Research Council Runs") {
+                    Text("\(model.snapshot.councilRuns.count)").font(T.mono).foregroundStyle(P.ink2)
+                }
+                LabeledContent("Self-Improvement Reliability") {
+                    Text(String(format: "%.1f%%", model.snapshot.improveRatePct)).font(T.mono).foregroundStyle(P.ink2)
+                }
+                if !model.snapshot.councilRuns.isEmpty {
+                    ForEach(model.snapshot.councilRuns.prefix(3)) { c in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Council: \(c.goal)").font(T.body).lineLimit(1)
+                            if !c.verdict.isEmpty {
+                                Text(c.verdict).font(T.caption).foregroundStyle(P.ink2).lineLimit(2)
+                            }
                         }
                     }
                 }

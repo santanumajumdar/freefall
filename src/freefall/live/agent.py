@@ -19,6 +19,7 @@ import json
 import re
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
@@ -69,6 +70,7 @@ Tools:
 - sandbox(op, code="", folder="", dest_file="", query=""): deterministic local data & file tools (`run_python`, `merge_csv`, `images_to_pdf`, `summarize_folder`, `search_files`).
 - automate(op, ...): long-horizon task plans (`plan_create` / `plan_step` / `plan_list`), mail/draft copilot (`mail_inbox` / `draft_add` / `draft_list` / `draft_approve`), parameterized macros (`macro_save` / `macro_run` / `macro_list`), parallel workers (`swarm_run` / `swarm_status`), event triggers (`add_clipboard_trigger` / `add_app_trigger`), and autonomy tiers (`autonomy_get` / `autonomy_set`).
 - undo(op="undo", steps=1): revert recent file moves, empty folder creations, or clipboard changes (`op="undo"|"history"`).
+- superbrain(op, ...): Phase 6 supercomputer capabilities: `status`, `route` (System 1 vs 2), `memory_query` / `memory_add` (knowledge graph + vector episodes), `critic_status`, `skill_lookup` / `skill_record` / `skill_run` (compiled app-skill cache), `council_run` / `council_status` (Researcher+Analyst+Skeptic swarm), `forge_create` / `forge_run` / `forge_list` (self-tested sandbox tools), `ambient_status` / `ambient_dismiss`, `fuse_context`, `improve_cycle` / `improve_report` / `improve_replay`.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
@@ -309,6 +311,52 @@ TOOLS = [
             "properties": {
                 "op": {"type": "string", "enum": ["undo", "history"]},
                 "steps": {"type": "integer"},
+            },
+            "required": ["op"],
+        },
+    ),
+    ToolSpec(
+        "superbrain",
+        "Phase 6 Superbrain: System1/System2 routing, knowledge-graph/vector memory, closed-loop critic, compiled skill cache, multi-agent Council, self-healing Tool Forge, ambient world model, predictive context fusion, and self-improvement loop.",
+        {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": [
+                        "status",
+                        "route",
+                        "memory_query",
+                        "memory_add",
+                        "critic_status",
+                        "skill_lookup",
+                        "skill_record",
+                        "skill_run",
+                        "council_run",
+                        "council_status",
+                        "forge_create",
+                        "forge_run",
+                        "forge_list",
+                        "ambient_status",
+                        "ambient_dismiss",
+                        "fuse_context",
+                        "improve_cycle",
+                        "improve_report",
+                        "improve_replay",
+                    ],
+                },
+                "id": {"type": "string"},
+                "goal": {"type": "string"},
+                "query": {"type": "string"},
+                "target": {"type": "string"},
+                "kind": {"type": "string"},
+                "strategy": {"type": "string"},
+                "name": {"type": "string"},
+                "lines": {"type": "array", "items": {"type": "string"}},
+                "code": {"type": "string"},
+                "test_code": {"type": "string"},
+                "params": {"type": "object"},
+                "dry_run": {"type": "boolean"},
             },
             "required": ["op"],
         },
@@ -674,6 +722,16 @@ class LiveAgent:
                 await s.emit("live.activity", who="agent", active=False, interrupted=True)
             elif ev.final:
                 self._mute_audio_until = 0.0
+                if hasattr(s, "router"):
+                    s.router.route(self.user_text, history_len=len(getattr(s, "_history", [])))
+                if hasattr(s, "fusion"):
+                    s.last_fused = s.fusion.fuse(
+                        self.user_text,
+                        state=getattr(s, "state", None),
+                        recall=getattr(s, "recall", None),
+                        memory=s.memory_graph() if hasattr(s, "memory_graph") else None,
+                        skills=s.skill_cache() if hasattr(s, "skill_cache") else None,
+                    )
         elif ev.kind == "transcript_out":
             self.agent_text += ev.text
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
@@ -720,6 +778,7 @@ class LiveAgent:
             "sandbox": self.tool_sandbox,
             "automate": self.tool_automate,
             "undo": self.tool_undo,
+            "superbrain": self.tool_superbrain,
             "task": self.tool_task,
             "draw": self.tool_draw,
         }.get(ev.name)
@@ -861,20 +920,61 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
+                from ..critic import capture_snapshot
+
+                critic = getattr(self.s, "critic", None)
+                router = getattr(self.s, "router", None)
+                si = self.s.self_improve() if hasattr(self.s, "self_improve") else None
+                last_critique = None
                 for line in batch:
+                    before = capture_snapshot(self.s) if critic is not None else None
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
+                        if router is not None:
+                            router.record_outcome(False)
+                        if si is not None:
+                            with suppress(Exception):
+                                si.record_trace(
+                                    kind="tool_error",
+                                    app=(before.app if before else ""),
+                                    request=line.strip(),
+                                    outcome=err,
+                                )
                         return {"ok": False, "done": done, "error": err}
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
                     done.append(status)
                     self.last_act_t = self.s.clock.now()
+                    if critic is not None and before is not None:
+                        after = capture_snapshot(self.s)
+                        strat = "ax_element" if "@" in line else "coordinate_click"
+                        critique = critic.evaluate(before, after, action_line=line.strip(), result_status=status, strategy_used=strat)
+                        last_critique = critique.to_dict()
+                        if critique.suspicious_noop and si is not None:
+                            with suppress(Exception):
+                                si.record_trace(
+                                    kind="critic_noop",
+                                    app=after.app or before.app,
+                                    request=line.strip(),
+                                    outcome=critique.reason,
+                                    detail=critique.hint,
+                                )
                     if act_failed(status):
                         if act_denied(status):
                             self.denials += 1
-                        return {"ok": False, "done": done, "error": status}
+                        if router is not None:
+                            router.record_outcome(False)
+                        res: dict[str, Any] = {"ok": False, "done": done, "error": status}
+                        if last_critique is not None:
+                            res["critique"] = last_critique
+                        return res
+                    if router is not None:
+                        router.record_outcome(True)
                     self._maybe_record_macro(line.strip())
-        return {"ok": True, "done": done}
+        res = {"ok": True, "done": done}
+        if last_critique is not None and last_critique.get("suspicious_noop"):
+            res["critique"] = last_critique
+        return res
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's
@@ -1420,6 +1520,147 @@ class LiveAgent:
                 return {"ok": False, "error": "Guide mode cannot undo actions"}
             return s.undo.undo(steps=steps, dry_run=(s.mode == "dry-run"))
         return {"ok": False, "error": f"unknown undo op {op_clean!r}"}
+
+    async def tool_superbrain(
+        self,
+        op: str = "status",
+        id: str = "",
+        goal: str = "",
+        query: str = "",
+        target: str = "",
+        kind: str = "",
+        strategy: str = "",
+        name: str = "",
+        lines: list[str] | None = None,
+        code: str = "",
+        test_code: str = "",
+        params: dict[str, Any] | None = None,
+        dry_run: bool | None = None,
+    ) -> dict:
+        from ..tool_forge import ToolForgeError
+
+        s = self.s
+        op_clean = (op or "").strip().lower()
+        dry = (s.mode == "dry-run") if dry_run is None else bool(dry_run)
+        try:
+            if op_clean == "status":
+                return {
+                    "ok": True,
+                    "router": s.router.status(),
+                    "memory": s.memory_graph().stats(),
+                    "critic": s.critic.summary(limit=5),
+                    "skills_count": len(s.skill_cache().load()),
+                    "forged_tools_count": len(s.tool_forge().list_tools()),
+                    "council_runs_count": len(s.council_engine().list_runs()),
+                    "ambient": s.ambient.snapshot(),
+                    "self_improve": s.self_improve().report(),
+                }
+            if op_clean == "route":
+                dec = s.router.route(goal or query, history_len=len(getattr(s, "_history", [])))
+                return {"ok": True, "decision": dec.to_dict()}
+            if op_clean == "memory_query":
+                return {"ok": True, **s.memory_graph().query(query or goal)}
+            if op_clean == "memory_add":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never writes persistent memory"}
+                summary = goal or query
+                ents = [(kind or "topic", target)] if target else None
+                ep_id = s.memory_graph().remember_episode(summary, kind=kind or "note", entities=ents)
+                if ep_id is None:
+                    return {"ok": False, "error": "rejected empty or sensitive memory content"}
+                return {"ok": True, "episode_id": ep_id, "stats": s.memory_graph().stats()}
+            if op_clean == "critic_status":
+                return {"ok": True, **s.critic.summary()}
+            if op_clean == "skill_lookup":
+                app_name = target or str((s.state or {}).get("frontmost_app") or "")
+                hits = s.skill_cache().lookup(goal or query, app=app_name)
+                return {"ok": True, "skills": [sk.to_dict() for sk in hits]}
+            if op_clean == "skill_record":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never compiles persistent skills"}
+                app_name = target or str((s.state or {}).get("frontmost_app") or "*")
+                sk = s.skill_cache().record_success(
+                    app=app_name,
+                    intent=goal or name,
+                    commands=lines or [],
+                    strategy=strategy or "act_lines",
+                )
+                return {"ok": True, "skill": sk.to_dict()}
+            if op_clean == "skill_run":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode cannot execute skills"}
+                app_name = target or str((s.state or {}).get("frontmost_app") or "")
+                hits = s.skill_cache().lookup(goal or query, app=app_name, limit=1)
+                if not hits:
+                    return {"ok": False, "error": "no matching compiled skill found"}
+                t0 = time.monotonic()
+                out = await s.live_act(hits[0].commands)
+                last = out[-1] if out else "no result"
+                ok = not act_failed(last)
+                if ok:
+                    s.skill_cache().record_success(
+                        app=hits[0].app,
+                        intent=hits[0].intent,
+                        commands=hits[0].commands,
+                        strategy=hits[0].strategy,
+                        elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                    )
+                else:
+                    s.skill_cache().record_failure(app=hits[0].app, intent=hits[0].intent)
+                return {"ok": ok, "skill": hits[0].intent, "results": out}
+            if op_clean == "council_run":
+                run = await s.council_engine().deliberate(goal or query)
+                return {"ok": run.status == "done", "run": run.to_dict()}
+            if op_clean == "council_status":
+                if id:
+                    run = s.council_engine().get(id)
+                    if run is None:
+                        return {"ok": False, "error": f"unknown council run {id!r}"}
+                    return {"ok": True, "run": run.to_dict()}
+                return {"ok": True, "runs": s.council_engine().list_runs()}
+            if op_clean == "forge_list":
+                return {"ok": True, "tools": [t.to_dict() for t in s.tool_forge().list_tools()]}
+            if op_clean == "forge_create":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode cannot forge tools"}
+                if not dry and hasattr(s, "autonomy_store") and s.autonomy_store().load().get("tool_forge") == "always_ask":
+                    ok = await s.confirm_action(f"Forge & test custom tool '{name}'")
+                    if not ok:
+                        return {"ok": False, "error": "denied by user"}
+                return s.tool_forge().create_and_verify(
+                    name,
+                    description=goal or name,
+                    code=code,
+                    test_code=test_code,
+                    dry_run=dry,
+                )
+            if op_clean == "forge_run":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode cannot execute forged tools"}
+                return s.tool_forge().execute(name, params or {}, dry_run=dry)
+            if op_clean == "ambient_status":
+                return {"ok": True, **s.ambient.snapshot()}
+            if op_clean == "ambient_dismiss":
+                return {"ok": s.ambient.dismiss(id), "snapshot": s.ambient.snapshot()}
+            if op_clean == "fuse_context":
+                fused = s.fusion.fuse(
+                    goal or query,
+                    state=s.state,
+                    recall=s.recall,
+                    memory=s.memory_graph(),
+                    skills=s.skill_cache(),
+                )
+                s.last_fused = fused
+                return {"ok": True, "fused": fused.to_dict(), "hint": fused.compact_hint()}
+            if op_clean == "improve_cycle":
+                return s.self_improve().run_cycle(dry_run=dry)
+            if op_clean == "improve_report":
+                return {"ok": True, **s.self_improve().report()}
+            if op_clean == "improve_replay":
+                return {"ok": True, "cases": s.self_improve().export_replay_cases()}
+            return {"ok": False, "error": f"unknown superbrain op {op_clean!r}"}
+        except (ToolForgeError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
 
     async def tool_task(self, op: str = "status", text: str = "") -> dict:
         s = self.s

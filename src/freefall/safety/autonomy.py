@@ -20,6 +20,8 @@ DEFAULT_POLICY = {
     "sandbox_write": "batch_confirm",
     "draft_send": "always_ask",
     "mcp_mutating": "always_ask",
+    "tool_forge": "batch_confirm",
+    "council_run": "auto_allow",
 }
 
 

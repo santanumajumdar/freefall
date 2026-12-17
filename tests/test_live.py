@@ -200,6 +200,7 @@ def test_openai_session_update_has_tools_and_vad():
         "sandbox",
         "automate",
         "undo",
+        "superbrain",
         "task",
         "draw",
     }

@@ -33,6 +33,10 @@ from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, Command, parse_line, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
+from ..ambient import AmbientObserver
+from ..brain_router import DualBrainRouter
+from ..context_fusion import ContextFusionEngine
+from ..critic import ActionCritic
 from ..recall import RecallRing
 from ..redact import error_text, redact
 from ..tasks.swarm_pool import SwarmPool
@@ -250,6 +254,19 @@ class Session:
         self.recall = RecallRing()
         self.undo = UndoJournal()
         self.swarm = SwarmPool(max_workers=3)
+        self.router = DualBrainRouter(
+            system1_spec=getattr(cfg, "fast_planner", "") or getattr(cfg, "provider", ""),
+            system2_spec=getattr(cfg, "escalation_planner", "") or getattr(cfg, "provider", ""),
+        )
+        self.critic = ActionCritic()
+        self.ambient = AmbientObserver()
+        self.fusion = ContextFusionEngine()
+        self._memory_graph = None
+        self._skill_cache = None
+        self._tool_forge = None
+        self._council = None
+        self._self_improve = None
+        self.last_fused = None
         self.headless = None
         self.trigger_scheduler = None
         self._prev_frontmost_app = ""
@@ -589,11 +606,19 @@ class Session:
         self.early.feed(payload, self.audio)
 
     def _on_early_transcript(self, text: str) -> None:
-        """Read-only speculative pre-warm on pause-gated partial transcript."""
+        """Read-only speculative pre-warm + context fusion on pause-gated partial transcript."""
         low = (text or "").strip().lower()
         if not low:
             return
         now = time.monotonic()
+        with suppress(Exception):
+            self.last_fused = self.fusion.fuse(
+                text,
+                state=self.state,
+                recall=self.recall,
+                memory=self.memory_graph(),
+                skills=self.skill_cache(),
+            )
         if now - self._prewarm_t < 1.5:
             return
         if "ax.query" in self.capabilities and any(
@@ -803,6 +828,7 @@ class Session:
                 tab_url = d.get("url") if isinstance(d.get("url"), str) else ""
                 if app_name or win_title or tab_url:
                     self.recall.record(app_name, win_title, tab_url)
+                    self.ambient.update_window(app_name, win_title, tab_url)
                 if app_name and app_name != self._prev_frontmost_app:
                     prev = self._prev_frontmost_app
                     self._prev_frontmost_app = app_name
@@ -1047,12 +1073,26 @@ class Session:
 
     def remember(self, t, outcome):
         """Keep a finished acting task for follow-ups, only while Memory is on."""
+        app = str(self.state.get("frontmost_app") or "MacOS")
+        low = (outcome or "").lower()
+        ok = not low.startswith(("denied", "blocked", "stopped", "error", "failed", "refused", "could not"))
+        self.router.record_outcome(ok)
+        with suppress(Exception):
+            self.self_improve().record_trace(
+                kind="success" if ok else "tool_error",
+                app=app,
+                request=t.title,
+                outcome=outcome,
+            )
         if not self.memory:
             self._history.clear()
             return
         _ = self.history  # expire first
         self._history.append((self.clock.now(), self.mode, t.title[:300], outcome[:400], t.id in self.user_tasks))
         del self._history[:-TASK_HISTORY]
+        with suppress(Exception):
+            ents = [("app", app)] if app else []
+            self.memory_graph().remember_episode(f"{t.title[:160]} -> {outcome[:160]}", kind="task", entities=ents)
 
     def turn_busy(self):
         """True while a planner task or a Live `act` owns the single turn."""
@@ -1628,6 +1668,45 @@ class Session:
         from ..safety.autonomy import AutonomyPolicyStore
 
         return AutonomyPolicyStore(getattr(self.cfg, "data_dir", "") or None)
+
+    def memory_graph(self):
+        from ..memory_graph import MemoryGraph
+
+        if self._memory_graph is None:
+            self._memory_graph = MemoryGraph(getattr(self.cfg, "data_dir", "") or None)
+        return self._memory_graph
+
+    def skill_cache(self):
+        from ..skill_cache import SkillCacheStore
+
+        if self._skill_cache is None:
+            self._skill_cache = SkillCacheStore(getattr(self.cfg, "data_dir", "") or None)
+        return self._skill_cache
+
+    def tool_forge(self):
+        from ..tool_forge import ToolForgeStore
+
+        if self._tool_forge is None:
+            self._tool_forge = ToolForgeStore(getattr(self.cfg, "data_dir", "") or None)
+        return self._tool_forge
+
+    def council_engine(self):
+        from ..council import BrainCouncil
+
+        if self._council is None:
+            self._council = BrainCouncil(
+                getattr(self.cfg, "data_dir", "") or None,
+                pool=self.swarm,
+                memory=self.memory_graph(),
+            )
+        return self._council
+
+    def self_improve(self):
+        from ..self_improve import SelfImprovementLoop
+
+        if self._self_improve is None:
+            self._self_improve = SelfImprovementLoop(getattr(self.cfg, "data_dir", "") or None)
+        return self._self_improve
 
     def ensure_watch(self):
         from ..tasks.watch import WatchMonitor
