@@ -64,6 +64,8 @@ public struct SessionConfig {
     /// on by default). Full-screen capture only: Private mode frames never
     /// hold the drawing layer.
     public var drawingsVisible = true
+    /// Announce the `routines` capability and allow `setRoutines` (Freefall.app).
+    public var enableRoutines = false
     public init() {}
 }
 
@@ -113,6 +115,7 @@ public final class ClientSession {
     /// Live voice playback, copied from `config` so turning spoken replies off
     /// in Settings silences the session that is already open.
     public var speakLive: Bool { didSet { if oldValue, !speakLive { voice.flush() } } }
+    public var autoFollowDisplay: Bool
     public var events = SessionEvents()
     public let clock = SessionClock()
     public let executor: Executor
@@ -132,6 +135,8 @@ public final class ClientSession {
     var history: FrameHistory
     var frames: [UInt32: Mapping] = [:]
     var latest: Mapping?
+    private let ocrFrameLock = NSLock()
+    private var latestFrameJPEG: Data?
     /// Runs dry-run commands. Internal so tests can read what it recorded.
     let simulation = Executor(mode: .dryRun)
     /// Changes on every stop. A command checks it on the executor queue right
@@ -193,6 +198,7 @@ public final class ClientSession {
         self.config = config
         confirmCountdown = config.confirmCountdown
         speakLive = config.speakLive
+        autoFollowDisplay = config.capture.autoFollowDisplay
         self.overlay = overlay
         executor = Executor(mode: config.mode, targetApp: config.targetApp, clock: clock)
         executor.restrictClicksToTarget = config.captureMode.restrictsClicks(targetApp: config.targetApp)
@@ -220,6 +226,10 @@ public final class ClientSession {
         }
         simulation.targetBrowser = browser
         if let s = config.speech { setSpeech(s, key: config.speechKey) }
+        overlay?.model.onTakeover = { [weak self] in
+            self?.overlay?.model.takeoverAvailable = false
+            self?.sendText("do it")
+        }
     }
 
     /// Swap the voice (Settings > Voice changed): stops the old one first.
@@ -233,6 +243,9 @@ public final class ClientSession {
 
     /// Silence now (talk shortcut, Esc). Queued lines are dropped too.
     public func stopSpeaking() { speaker?.stop() }
+    public var isSpeaking: Bool { speaker?.isSpeaking == true }
+    /// True while streamed Live voice is playing out of the speaker (plus brief echo tail).
+    public var isLiveSpeaking: Bool { voice.isSuppressingEcho }
 
     /// One Esc: stop talking and wipe the drawings (the brain hears it).
     /// Esc twice still stops everything.
@@ -245,6 +258,7 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = Freefall.capabilities
+        if config.enableRoutines { c.append("routines") }
         if overlay != nil {
             c.append("draw")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
@@ -512,6 +526,11 @@ public final class ClientSession {
         send(EventType.memorySet, ["text": text.prefixScalars(WireLimits.memoryChars)])  // the brain refuses longer
     }
 
+    /// Replace the session's portable saved routines.
+    public func setRoutines(_ routines: [NamedRoutine]) {
+        send(EventType.routinesSet, ["routines": Array(routines.prefix(32))])
+    }
+
     /// Ask the brain to type `text` into the focused field. It runs as a
     /// `type` command through the safety gate in the session's mode, and
     /// comes back down as a normal command. False when there is nothing to type.
@@ -565,10 +584,15 @@ public final class ClientSession {
         let target = config.targetApp ?? q.app
         let bound = config.isPrivate ? capturer?.bound : nil
         let mapping = latest
+        let ocrJPEG = config.captureEnabled && !config.blankFrames ? ocrFrameLock.withLock { latestFrameJPEG } : nil
         let t0 = Date()
         axWork.async { [weak self] in
             let app = AXSearch.app(target: target, bound: bound)
-            let (name, els) = AXSearch.elements(of: app, mapping: mapping)
+            let (name, baseEls) = AXSearch.elements(of: app, mapping: mapping)
+            var els = baseEls
+            if els.count < 4, let jpeg = ocrJPEG, let m = mapping {
+                els += VisionOCR.recognize(jpeg: jpeg, mapping: m)
+            }
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -611,6 +635,8 @@ public final class ClientSession {
         return NSBitmapImageRep(cgImage: img).representation(using: .jpeg, properties: [.compressionFactor: 0.7])
     }
 
+    private var lastDisplaySwitchAt: Double = 0
+
     func sendFrame(_ f: CapturedFrame) {
         guard connection.isOpen, mayTalk else { return }
         lastCaptureFailure = nil
@@ -624,8 +650,28 @@ public final class ClientSession {
         frames[f.seq] = f.mapping
         if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = f.mapping
+        if !config.blankFrames { ocrFrameLock.withLock { latestFrameJPEG = f.jpeg } }
         events.frame(f)
         refreshElements(seq: f.seq, mapping: f.mapping)
+        checkAutoFollowDisplay()
+    }
+
+    /// Multi-display auto-follow: switch ScreenCaptureKit onto whichever
+    /// display currently holds the pointer when moving across screens.
+    func checkAutoFollowDisplay() {
+        guard autoFollowDisplay, config.captureMode == .screen,
+              capturing, capturer != nil, (live != nil || busy) else { return }
+        let now = clock.now()
+        guard now - lastDisplaySwitchAt >= 1.5 else { return }
+        guard let active = Displays.containing(Displays.pointer),
+              let curID = capturer?.display.id, active.id != curID else { return }
+        lastDisplaySwitchAt = now
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.connection.isOpen, self.config.captureMode == .screen else { return }
+            self.capturer?.stop()
+            self.capturing = false
+            self.startCapture()
+        }
     }
 
     // MARK: element tables (ax.elements)
@@ -964,6 +1010,7 @@ public final class ClientSession {
         case "point":
             guard let p = mark.point else { return }
             o.model.point(to: p)
+            if config.mode != .guide { o.model.takeoverAvailable = true }
             var below = p.y + 34  // under the companion, which lands on the point
             if let r = mark.rect, r.width > 2, r.height > 2 {  // an element: outline it too
                 try? store.add(DrawItem(spec: DrawSpec(shape: .box), place: DrawPlacement(rect: r.insetBy(dx: -4, dy: -4)), start: now))
@@ -1056,6 +1103,9 @@ public final class ClientSession {
                     return
                 }
                 if let w = win { o.drawing.anchor(window: w.id, origin: w.origin) }
+                if [.circle, .box, .highlight, .arrow, .step].contains(spec.shape), self.config.mode != .guide {
+                    o.model.takeoverAvailable = true
+                }
                 self.events.guide(GuideMark(kind: spec.shape.rawValue,
                                             point: spec.shape == .arrow || spec.shape == .line ? place.points.last : place.anchor,
                                             rect: place.rect, label: spec.text))

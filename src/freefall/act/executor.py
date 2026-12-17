@@ -28,6 +28,8 @@ class ExecResult:
     injected: bool = False
     error: str | None = None
     opened_app: str | None = None
+    no_visible_effect: bool = False
+    browser_note: str | None = None
 
 
 class Executor:

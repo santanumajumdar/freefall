@@ -1,5 +1,7 @@
 import AppKit
 import ApplicationServices
+import FreefallCore
+import Vision
 
 /// Thin, fail-soft wrapper over the Accessibility API. Every call returns nil
 /// or false instead of throwing, so the executor can fall back to events.
@@ -188,6 +190,24 @@ public struct AXNode: CustomStringConvertible {
 public enum AXPermission {
     public static var trusted: Bool { AXIsProcessTrusted() }
 
+    /// True when global Accessibility is granted, or when a specific target
+    /// app responds to an Accessibility role probe (supports macOS 27+ per-app
+    /// System & App Protection Override in Private mode).
+    public static func canAccess(pid: pid_t) -> Bool {
+        if AXIsProcessTrusted() { return true }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(app, kAXRoleAttribute as CFString, &value)
+        return err != .apiDisabled && err != .cannotComplete
+    }
+
+    public static func canAccess(appName: String?) -> Bool {
+        if AXIsProcessTrusted() { return true }
+        guard let name = appName, !name.isEmpty, let running = Apps.find(name) else { return false }
+        return canAccess(pid: running.processIdentifier)
+    }
+
     /// Shows the system prompt only when `prompt` is true.
     public static func check(prompt: Bool) -> Bool {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
@@ -221,5 +241,34 @@ public enum Apps {
             if r.contains(p) { return pid }
         }
         return nil
+    }
+}
+
+/// On-device Apple Vision OCR fallback for screens/apps with sparse Accessibility trees.
+public enum VisionOCR {
+    public static func recognize(jpeg: Data, mapping: Mapping, maxItems: Int = 60) -> [AXElementInfo] {
+        guard !jpeg.isEmpty else { return [] }
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .fast
+        req.usesLanguageCorrection = false
+        let handler = VNImageRequestHandler(data: jpeg, options: [:])
+        do { try handler.perform([req]) } catch { return [] }
+        let observations = req.results ?? []
+        var out: [AXElementInfo] = []
+        out.reserveCapacity(min(maxItems, observations.count))
+        for obs in observations {
+            guard out.count < maxItems,
+                  let cand = obs.topCandidates(1).first else { continue }
+            let text = cand.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            // Vision uses normalized bottom-left coordinates; convert to top-left frame pixels.
+            let bb = obs.boundingBox
+            let w = max(8, Int((bb.width * CGFloat(mapping.shotW)).rounded()))
+            let h = max(8, Int((bb.height * CGFloat(mapping.shotH)).rounded()))
+            let x = max(0, Int((bb.minX * CGFloat(mapping.shotW)).rounded()))
+            let y = max(0, Int(((1.0 - bb.maxY) * CGFloat(mapping.shotH)).rounded()))
+            out.append(AXElementInfo(role: "AXStaticText", title: text, x: x, y: y, w: w, h: h, help: "ocr"))
+        }
+        return out
     }
 }

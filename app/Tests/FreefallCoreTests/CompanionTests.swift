@@ -227,4 +227,25 @@ import Testing
         #expect(MemoryStore.statedPreference(in: "Always reply in French") == "Always reply in French")
         #expect(MemoryStore.statedPreference(in: "open Safari") == nil)
     }
+
+    @Test func structuredMemoryCategoriesAndRemoval() {
+        let dir = scratchDir()
+        defer { try? FileManager.default.removeItem(at: dir.deletingLastPathComponent()) }
+        let m = MemoryStore(directory: dir)
+        m.add("Google Chrome", category: .preferredApp)
+        m.add("https://mail.google.com", category: .frequentLink)
+        m.add("Raj on Slack", category: .person)
+        m.add("~/Downloads", category: .folder)
+        let ctx = m.context()
+        #expect(ctx.contains("Preferred apps: Google Chrome"))
+        #expect(ctx.contains("Frequent links: https://mail.google.com"))
+        #expect(ctx.contains("People: Raj on Slack"))
+        #expect(ctx.contains("Folders: ~/Downloads"))
+
+        if let id = m.contents.people.first?.id {
+            m.remove(id: id, category: .person)
+        }
+        #expect(m.contents.people.isEmpty)
+        #expect(MemoryStore(directory: dir).contents.preferredApps.count == 1)
+    }
 }

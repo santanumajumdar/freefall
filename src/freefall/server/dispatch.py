@@ -263,6 +263,44 @@ class WireSink(Executor):
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
             # The brain refuses these first; this holds even if a caller skips it.
             return ExecResult(cmd, error="guide_mode: Guide never acts")
+        if cmd.verb == "browser":
+            if s.mode == "dry-run":
+                return ExecResult(cmd, posted_t=s.clock.now())
+            from ..browser_bridge import BrowserBridge, BrowserBridgeError
+            import json as _json
+
+            bridge = BrowserBridge.shared
+            if bridge is None:
+                return ExecResult(cmd, error="browser_bridge_unavailable")
+            op = cmd.args["op"]
+            params = {k: v for k, v in cmd.args.items() if k != "op"}
+            try:
+                out = await bridge.call(op, **params)
+                note = _json.dumps(out, ensure_ascii=False)[:3200] if out is not None else "ok"
+                return ExecResult(cmd, posted_t=s.clock.now(), browser_note=f"browser {op}: {note}")
+            except BrowserBridgeError as exc:
+                return ExecResult(cmd, error=str(exc))
+        if cmd.verb == "files":
+            import json as _json
+            from ..files import FileOpError, list_folder, make_folder, move_items, stage_latest_file
+
+            op = cmd.args["op"]
+            dry = s.mode == "dry-run"
+            try:
+                if op == "list":
+                    out = list_folder(cmd.args["path"])
+                elif op == "mkdir":
+                    out = make_folder(cmd.args["path"], dry_run=dry)
+                elif op == "move":
+                    out = move_items(cmd.args["src"], cmd.args["dest"], kind=cmd.args.get("kind", ""), dry_run=dry)
+                elif op == "stage":
+                    out = stage_latest_file(cmd.args["path"], kind=cmd.args.get("kind", ""), dry_run=dry)
+                else:
+                    return ExecResult(cmd, error="unknown_files_op")
+                note = _json.dumps(out, ensure_ascii=False)[:3200]
+                return ExecResult(cmd, posted_t=s.clock.now(), browser_note=f"files {op}: {note}")
+            except FileOpError as exc:
+                return ExecResult(cmd, error=str(exc))
         if cmd.verb == "say":
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
@@ -278,11 +316,12 @@ class WireSink(Executor):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
+        frame_seq = frame.seq if frame is not None else 0
         item = dict(
             cmd_id=s.cmd_id,
             line=cmd.raw,
-            seq=frame.seq,
-            frame_seq=frame.seq,
+            seq=frame_seq,
+            frame_seq=frame_seq,
             mode=s.mode,
         )
         if point := target(cmd, frame):
@@ -336,6 +375,8 @@ class WireSink(Executor):
         )
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         observed = reply.get("observed")
+        if isinstance(observed, dict) and observed.get("effect") == "no_visible_effect":
+            result.no_visible_effect = True
         if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):
             display = observed.get("opened_app")
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
@@ -523,6 +564,13 @@ class SessionBrain(Brain):
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
+            if timing.extra.get("no_visible_effect") and s.mode == "background":
+                self._done_summary = None
+                self.interrupt("no visible effect")
+                self.feedback.append(
+                    f"{cmd.raw} had no visible effect in Background mode (this app may ignore background clicks/keys); "
+                    'try an element #N, open "https://...", or tell the user with say to switch to Drive mode.'
+                )
             self._recoveries = 0
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
                 hit = None
@@ -597,18 +645,24 @@ class SessionBrain(Brain):
 
     async def raw(self, lines):
         frame = self.ring.newest()
-        if not frame or not lines:
+        if not lines:
             raise ValueError("need a frame and at least one command")
-        table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
-        commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+        fw = frame.width if frame is not None else None
+        fh = frame.height if frame is not None else None
+        table = self.elements.for_frame(fw, fh) if (self.elements and fw and fh) else None
+        commands = [parse_line(line, width=fw, height=fh, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
+        needs_frame = any(c.verb in (COORD_VERBS | ELEMENT_REF_VERBS | draw.ALL_DRAW_VERBS) for c in commands)
+        if needs_frame and frame is None:
+            raise ValueError("need a frame and at least one command")
         self.task = "Direct commands"
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
                     t = self.clock.now()
-                    await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
+                    ft = frame.t if frame is not None else t
+                    await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, ft, t, t, t, t), frame)
                     last = self.timings[-1].extra
                     if self.interrupted.is_set() or last["verdict"] == "deny" and not last.get("soft"):
                         break

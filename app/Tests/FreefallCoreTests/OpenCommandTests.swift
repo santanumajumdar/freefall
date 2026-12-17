@@ -30,6 +30,8 @@ import Testing
 
     @Test func resolvesFoldersAndApps() {
         #expect(resolve("downloads") == .folder(path: "/Homes/me/Downloads"))
+        #expect(resolve("download folder") == .folder(path: "/Homes/me/Downloads"))
+        #expect(resolve("downloads folder") == .folder(path: "/Homes/me/Downloads"))
         #expect(resolve("Desktop") == .folder(path: "/Homes/me/Desktop"))
         #expect(resolve("home") == .folder(path: "/Homes/me"))
         #expect(resolve("applications") == .folder(path: "/Applications"))

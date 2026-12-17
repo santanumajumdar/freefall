@@ -64,8 +64,8 @@ public struct BuddyView: View {
         switch state {
         case .waiting, .paused: return (Theme.Palette.hold.opacity(0.45), 7, 4)
         case .error: return (Theme.Palette.cutaway.opacity(0.4), 6, 4)
-        case .working: return (Theme.Palette.canopy.opacity(0.55), 10, 6)
-        default: return (Theme.Palette.canopy.opacity(0.40), 6, 4)
+        case .working: return (Theme.Palette.buddy.opacity(0.55), 10, 6)
+        default: return (Theme.Palette.buddy.opacity(0.40), 6, 4)
         }
     }
 
@@ -74,13 +74,13 @@ public struct BuddyView: View {
         ZStack {
             if state == .listening {
                 let lv = micLevel
-                Circle().stroke(Theme.Palette.canopy, lineWidth: 1.6)
+                Circle().stroke(Theme.Palette.buddy, lineWidth: 1.6)
                     .frame(width: 22, height: 22)
                     .scaleEffect(reduce ? 1.3 : 1 + lv * 0.9)
                     .opacity(reduce ? 0.2 + lv * 0.5 : 0.55)
                     .position(x: 16, y: 16)
                 if !reduce {
-                    Circle().stroke(Theme.Palette.canopy, lineWidth: 1.2)
+                    Circle().stroke(Theme.Palette.buddy, lineWidth: 1.2)
                         .frame(width: 22, height: 22)
                         .scaleEffect(1.3 + lv * 1.3)
                         .opacity(0.22)

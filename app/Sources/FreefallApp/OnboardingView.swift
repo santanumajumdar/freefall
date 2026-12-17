@@ -447,7 +447,7 @@ struct OnboardingView: View {
                 .obLabel("\(p.name): not allowed yet")
             Button(button) {
                 if isMic {
-                    Task { await mic.resolve { PermissionsModel.open(p.pane) } }
+                    Task { @MainActor in await mic.resolve { PermissionsModel.open(p.pane) } }
                 } else {
                     PermissionsModel.open(p.pane)
                 }

@@ -57,6 +57,7 @@ public struct CaptureOptions: Sendable {
     /// targets for the model to point at. The window mask still applies.
     public var cropToTarget = true
     public var displayID: CGDirectDisplayID = CGMainDisplayID()
+    public var autoFollowDisplay = true
     public init() {}
 }
 

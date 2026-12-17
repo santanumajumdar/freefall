@@ -54,6 +54,12 @@ public enum Command: Equatable, Sendable {
     /// brain cuts it from the frame and sends it with the command; the client
     /// only writes the clipboard. No OS events, but it acts: refused in Guide.
     case copyRegion(x: Int, y: Int, w: Int, h: Int)
+    /// Run a named Apple Shortcut via `/usr/bin/shortcuts run`. Refused in Guide.
+    case shortcut(name: String, input: String?)
+    /// Tile/resize the target or frontmost window via Accessibility. Refused in Guide.
+    case window(action: String)
+    /// Post a macOS volume or media transport action. Refused in Guide.
+    case media(action: String)
     /// Guide: fly the pointer overlay to a place and show a label. Never acts.
     case pointAt(x: Int, y: Int, label: String)
     case pointElement(n: Int, label: String)
@@ -113,6 +119,9 @@ public enum Command: Equatable, Sendable {
         case .focusElement: return "focus"
         case .open: return "open"
         case .copyRegion: return "copy"
+        case .shortcut: return "shortcut"
+        case .window: return "window"
+        case .media: return "media"
         case .pointAt, .pointElement: return "point"
         case .draw(let d): return d.shape.rawValue
         case .clearInk: return "clear"
@@ -120,7 +129,7 @@ public enum Command: Equatable, Sendable {
     }
 
     /// Commands that change the outside world.
-    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "scroll", "focus", "open", "copy"].contains(verb) }
+    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "scroll", "focus", "open", "copy", "shortcut", "window", "media"].contains(verb) }
 
     /// The screenshot point a pointer command acts on (first point for drag).
     public var point: (x: Int, y: Int)? {
@@ -152,7 +161,7 @@ public enum CommandParser {
     static let inkVerbs: Set<String> = DrawParser.verbs
     static let verbs: Set<String> = Set([
         "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-        "wait", "inspect", "say", "done", "task", "note", "focus", "open", "point", "ink", "copy",
+        "wait", "inspect", "say", "done", "task", "note", "focus", "open", "point", "ink", "copy", "shortcut", "window", "media",
     ]).union(inkVerbs)
     public static let maxElementID = 100_000
     public static let maxOpenChars = 200
@@ -281,6 +290,59 @@ public enum CommandParser {
             let word = verbRaw == "ink" ? "ink" : verbWord
             return DrawParser.parse(verb: verb, verbWord: word, rest: rest, width: width, height: height, inBounds: inBounds)
                 .map { ParsedLine(raw: s, index: index, result: $0) }
+        }
+
+        if verb == "shortcut" {
+            let r = rest.trimmingCharacters(in: .whitespaces)
+            guard !r.isEmpty else { return verbWord.first?.isUppercase == true ? nil : bad("shortcut needs a quoted name") }
+            guard r.first == "\"" || r.first == "'" else {
+                return verbWord.first?.isUppercase == true ? nil : bad("shortcut needs a quoted name")
+            }
+            let quoteChar = r.first!
+            var endIdx: String.Index?
+            var esc = false
+            var idx = r.index(after: r.startIndex)
+            while idx < r.endIndex {
+                let c = r[idx]
+                if esc { esc = false }
+                else if c == "\\" { esc = true }
+                else if c == quoteChar { endIdx = idx; break }
+                idx = r.index(after: idx)
+            }
+            guard let end = endIdx else { return bad("unterminated quoted string") }
+            let name = unquote(String(r[...end]))
+            let validName = !name.trimmingCharacters(in: .whitespaces).isEmpty && name.count <= 120
+                && !name.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+                && !name.contains("/")
+            guard validName else { return bad("shortcut needs a valid name (1-120 printable chars)") }
+            let tail = String(r[r.index(after: end)...]).trimmingCharacters(in: .whitespaces)
+            if tail.isEmpty { return ok(.shortcut(name: name, input: nil)) }
+            guard tail.count >= 2, let tf = tail.first, tf == tail.last, tf == "\"" || tf == "'" else {
+                return bad("shortcut optional input must be a quoted string")
+            }
+            let input = unquote(tail)
+            guard input.count <= maxTypeChars else { return bad("shortcut input too long") }
+            return ok(.shortcut(name: name, input: input))
+        }
+
+        if verb == "window" {
+            let r = rest.trimmingCharacters(in: .whitespaces)
+            guard !r.isEmpty else { return verbWord.first?.isUppercase == true ? nil : bad("window needs an action") }
+            let action = unquote(r).trimmingCharacters(in: .whitespaces).lowercased()
+            guard ["left", "right", "center", "maximize", "minimize"].contains(action) else {
+                return bad("window needs left|right|center|maximize|minimize")
+            }
+            return ok(.window(action: action))
+        }
+
+        if verb == "media" {
+            let r = rest.trimmingCharacters(in: .whitespaces)
+            guard !r.isEmpty else { return verbWord.first?.isUppercase == true ? nil : bad("media needs an action") }
+            let action = unquote(r).trimmingCharacters(in: .whitespaces).lowercased()
+            guard ["play_pause", "volume_up", "volume_down", "mute", "next", "previous"].contains(action) else {
+                return bad("media needs play_pause|volume_up|volume_down|mute|next|previous")
+            }
+            return ok(.media(action: action))
         }
 
         if stringVerbs.contains(verb) {

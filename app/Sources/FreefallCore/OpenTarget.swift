@@ -45,9 +45,15 @@ public enum OpenTarget: Equatable, Sendable {
     /// Spoken folder names -> path under the home folder ("" = home itself),
     /// or an absolute path.
     public static let folders: [String: String] = [
-        "home": "", "home folder": "", "desktop": "Desktop", "documents": "Documents", "downloads": "Downloads",
-        "pictures": "Pictures", "music": "Music", "movies": "Movies", "public": "Public",
-        "applications": "/Applications",
+        "home": "", "home folder": "",
+        "desktop": "Desktop", "desktop folder": "Desktop",
+        "document": "Documents", "documents": "Documents", "document folder": "Documents", "documents folder": "Documents",
+        "download": "Downloads", "downloads": "Downloads", "download folder": "Downloads", "downloads folder": "Downloads",
+        "picture": "Pictures", "pictures": "Pictures", "picture folder": "Pictures", "pictures folder": "Pictures",
+        "music": "Music", "music folder": "Music",
+        "movie": "Movies", "movies": "Movies", "movie folder": "Movies", "movies folder": "Movies",
+        "public": "Public",
+        "application": "/Applications", "applications": "/Applications", "applications folder": "/Applications",
     ]
 
     public static func appDirectories(home: String) -> [String] {

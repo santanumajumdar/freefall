@@ -30,4 +30,24 @@ import Testing
         let silent = try #require(PCMConverter(from: format)).convert(input)
         #expect(!silent.isEmpty && AudioLevel.rms(silent) < 0.001)
     }
+
+    @Test func energyGateVADDetectsSpeechBurstAndHangoverEnd() {
+        var vad = EnergyGateVAD(sampleRate: 24_000, startMs: 80, hangoverMs: 120, preRollChunks: 2)
+        let silent = PCMChunker.littleEndian([Int16](repeating: 0, count: 960))  // 40 ms
+        let loud = PCMChunker.littleEndian((0..<960).map { i in Int16(8_000 * sin(Double(i) * 0.1)) })
+
+        #expect(vad.feed(silent).isEmpty)
+        #expect(vad.feed(silent).isEmpty)
+        // First 40 ms loud chunk doesn't cross 80 ms start threshold yet.
+        #expect(vad.feed(loud).isEmpty)
+        // Second 40 ms loud chunk triggers start + pre-roll audio.
+        let opened = vad.feed(loud)
+        #expect(opened.first == .started)
+        #expect(opened.contains { if case .audio = $0 { return true }; return false })
+        // Three 40 ms silent chunks (120 ms) cross hangover and end the utterance.
+        #expect(vad.feed(silent).count == 1)
+        #expect(vad.feed(silent).count == 1)
+        let closed = vad.feed(silent)
+        #expect(closed.last == .ended)
+    }
 }

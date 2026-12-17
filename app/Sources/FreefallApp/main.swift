@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var hotkey: Hotkey?
     var stopHotkey: Hotkey?
     var openHotkey: Hotkey?
+    var restartHotkey: Hotkey?
     /// The command box as a floating window, when the menu-bar icon cannot hold the popover.
     var commandPanel: NSPanel?
     private var indicatorObserver: AnyCancellable?
@@ -90,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.overlay.model.visible = state.showBuddy
         state.overlay.model.followPointer = state.followCursor
         state.overlay.show()
+        Watchdog.shared.start()
         indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApp)
             .combineLatest(state.$label, state.$listening)
             .sink { [weak self] _ in
@@ -156,6 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func commandView(on screen: NSScreen) -> PopoverView {
         PopoverView(state: state, openSettings: { [weak self] in self?.show("settings") },
                     openHistory: { [weak self] in self?.show("history") },
+                    openAutomations: { [weak self] in self?.show("automations") },
                     maximumHeight: CommandBox.maxHeight(visibleFrame: screen.visibleFrame))
     }
 
@@ -274,6 +277,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         hotkey = nil
         stopHotkey = nil
         openHotkey = nil
+        restartHotkey = Hotkey(id: 4, keyCode: 53, modifiers: UInt32(controlKey | optionKey | cmdKey),
+                               down: { Watchdog.forceRestart() }, up: {})
         var taken: [String] = []
         let talk = state.companion.talk
         refreshIndicator()  // the tooltip names the chosen talk shortcut
@@ -370,14 +375,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             m.addItem(.separator())
         }
+        let autoItem = NSMenuItem(title: "Automations…", action: #selector(openAutomationsWindow), keyEquivalent: "")
+        autoItem.target = self
+        m.addItem(autoItem)
         let settings = NSMenuItem(title: "Settings…", action: #selector(openSettingsWindow), keyEquivalent: ",")
         settings.target = self
         m.addItem(settings)
+        let restartItem = NSMenuItem(title: "Restart Freefall", action: #selector(forceRestartAction), keyEquivalent: "")
+        restartItem.target = self
+        m.addItem(restartItem)
         m.addItem(withTitle: "Quit Freefall", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         return m
     }
 
     @objc func openSettingsWindow() { show("settings") }
+    @objc func openAutomationsWindow() { show("automations") }
+    @objc func forceRestartAction() { Watchdog.forceRestart() }
 
     /// The app menu's update item follows the update phase (title, progress, enabled).
     func refreshUpdateItem() {
@@ -427,6 +440,10 @@ enum AppWindows {
         case "history":
             view = AnyView(HistoryView(state: state))
             title = "History"
+            style.insert(.fullSizeContentView)
+        case "automations":
+            view = AnyView(AutomationsView(state: state))
+            title = "Automations"
             style.insert(.fullSizeContentView)
         case "disclosure":
             view = AnyView(DisclosureView(state: state, done: onboardingDone))

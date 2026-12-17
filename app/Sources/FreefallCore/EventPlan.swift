@@ -181,8 +181,8 @@ public enum EventPlanner {
             return []
         case .pressElement, .typeElement, .focusElement:
             return []  // acted on through accessibility, not planned as OS events
-        case .open:
-            return []  // done through NSWorkspace, not OS input events
+        case .open, .shortcut, .window, .media:
+            return []  // done through NSWorkspace, AX window, media keys, or /usr/bin/shortcuts, not OS input queue
         case .copyRegion:
             return []  // writes the clipboard, not OS input events
         case .pointAt, .pointElement, .draw, .clearInk:

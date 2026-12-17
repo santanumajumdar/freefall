@@ -16,11 +16,13 @@ from io import BytesIO
 from PIL import Image
 
 from .. import draw, instant
+from ..aliases import Aliases
 from ..app_notes import AppNotes
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
+from ..audio.wake import extract_barge_in, extract_command
 from ..brain import BrainConfig
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
@@ -28,15 +30,18 @@ from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
-from ..commands import MAX_TYPE_CHARS, quote
+from ..commands import MAX_TYPE_CHARS, Command, parse_line, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
+from ..recall import RecallRing
 from ..redact import error_text, redact
+from ..tasks.swarm_pool import SwarmPool
+from ..undo import UndoJournal
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
 from ..safety.gate import TypedLine
 from ..tasks import TaskStore
-from ..tasks.routines import Recording
+from ..tasks.routines import Recording, RoutineStore
 from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
@@ -242,9 +247,19 @@ class Session:
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
+        self.recall = RecallRing()
+        self.undo = UndoJournal()
+        self.swarm = SwarmPool(max_workers=3)
+        self.headless = None
+        self.trigger_scheduler = None
+        self._prev_frontmost_app = ""
+        self.watch = None
+        self.recording_macro: tuple[str, list[str]] | None = None
+        self._prewarm_t = 0.0
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
+        self.wake_active_until = 0.0
         self.job = None
         # A Live `act` or `draw` batch holds the turn (live_turn). idle()
         # watches this as well as `job`: Live does not use `job`, and a second
@@ -335,7 +350,9 @@ class Session:
         # here; it reaches only the planner prompt.
         self.memory = ""
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
-        self.routines = {}  # supplied by this client only, never read from another session
+        self._routine_store = RoutineStore.in_data_dir(cfg.data_dir) if getattr(cfg, "data_dir", "") else None
+        self.routines = self._routine_store.all() if self._routine_store else {}
+        self.queued_requests = deque(maxlen=5)
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
@@ -562,10 +579,29 @@ class Session:
             try:
                 if not early_enabled(self.cfg):
                     return
-                self.early = EarlyTranscriber(make_stt(self.cfg.stt, self.cfg), 24000)
+                self.early = EarlyTranscriber(
+                    make_stt(self.cfg.stt, self.cfg),
+                    24000,
+                    on_transcript=self._on_early_transcript,
+                )
             except Exception:
                 return  # a bad setting or STT: transcribe at release as before
         self.early.feed(payload, self.audio)
+
+    def _on_early_transcript(self, text: str) -> None:
+        """Read-only speculative pre-warm on pause-gated partial transcript."""
+        low = (text or "").strip().lower()
+        if not low:
+            return
+        now = time.monotonic()
+        if now - self._prewarm_t < 1.5:
+            return
+        if "ax.query" in self.capabilities and any(
+            v in low for v in ("click", "press", "tap", "type", "scroll", "select")
+        ):
+            self._prewarm_t = now
+            with suppress(RuntimeError):
+                asyncio.create_task(self.ax_query())
 
     async def listen(self, pcm, early=None):
         try:
@@ -584,6 +620,8 @@ class Session:
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
             if not text:
+                if self.cfg.wake_word:
+                    return
                 await self.emit("error", code="audio", message="No speech heard")
                 return
             failure = "Speech recognized. Task did not start."
@@ -591,9 +629,36 @@ class Session:
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
                 failure = "Heard stop. Could not stop the task."
+                self.wake_active_until = 0.0
                 await self.stop()
                 return
+            if self.cfg.wake_word:
+                now_t = self.clock.now()
+                triggered, command = extract_command(
+                    text,
+                    self.cfg.wake_word,
+                    follow_up_active=now_t <= self.wake_active_until,
+                )
+                if not triggered:
+                    return
+                if not command:
+                    self.wake_active_until = now_t + 8.0
+                    await self.emit("say", text="Listening")
+                    await self.label("Listening")
+                    return
+                self.wake_active_until = 0.0
+                text = command
             if not self.guard_tripped():
+                if self.turn_busy():
+                    barge, corrected = extract_barge_in(text)
+                    if barge:
+                        await self.stop()
+                        if corrected:
+                            await self.start(corrected, user=True)
+                        return
+                    self.queued_requests.append(text)
+                    await self.emit("say", text="Queued")
+                    return
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
             await self.audio_error(
@@ -707,7 +772,20 @@ class Session:
                     raise ValueError("unknown routine")
                 # Typed by the user, unless it is a History replay: a replayed
                 # title may be model text, so it never becomes a user task.
-                await self.start(d["text"], user=not replay)
+                txt = d["text"]
+                if self.live is not None and not replay and not required:
+                    if is_stop(txt):
+                        await self.stop(True)
+                    else:
+                        app = self.target_app or (self.state.get("frontmost_app") if isinstance(self.state.get("frontmost_app"), str) else None)
+                        aliases = Aliases.in_data_dir(self.cfg.data_dir).effective() if getattr(self.cfg, "data_dir", "") else None
+                        if instant.match(txt, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app, aliases=aliases):
+                            await self.start(txt, user=True)
+                        else:
+                            await self.emit("live.transcript", role="user", text=txt[-400:], final=True)
+                            await self.live.backend.send_text(txt)
+                    return
+                await self.start(txt, user=not replay)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -720,6 +798,16 @@ class Session:
                 self.state.pop("ax_focus", None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
+                app_name = d.get("frontmost_app") if isinstance(d.get("frontmost_app"), str) else ""
+                win_title = d.get("window_title") if isinstance(d.get("window_title"), str) else ""
+                tab_url = d.get("url") if isinstance(d.get("url"), str) else ""
+                if app_name or win_title or tab_url:
+                    self.recall.record(app_name, win_title, tab_url)
+                if app_name and app_name != self._prev_frontmost_app:
+                    prev = self._prev_frontmost_app
+                    self._prev_frontmost_app = app_name
+                    if self.trigger_scheduler is not None:
+                        asyncio.create_task(self.trigger_scheduler.notify_app_transition(prev, app_name))
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
@@ -740,6 +828,8 @@ class Session:
                 if "routines" not in self.capabilities:
                     raise ValueError("routines unavailable")
                 self.routines = routines.catalog(d)
+                if self._routine_store:
+                    self._routine_store.save_all(self.routines)
             case "memory.set":
                 text = d.get("text")
                 if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
@@ -868,8 +958,24 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        fast_model = None
+        fast_spec = getattr(cfg, "fast_planner", "") if (planning and model is None and not guide) else ""
+        if fast_spec:
+            try:
+                fast_model = get_provider(fast_spec, cfg)
+            except Exception:
+                fast_model = None
+        esc_model = None
+        esc_spec = getattr(cfg, "escalation_planner", "") if (planning and model is None) else ""
+        if esc_spec:
+            try:
+                esc_model = get_provider(esc_spec, cfg)
+            except Exception:
+                esc_model = None
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
+            fast_provider=fast_model,
+            escalation_provider=esc_model,
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -988,8 +1094,14 @@ class Session:
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
             app = self.target_app or (front if isinstance(front, str) else None)
+            aliases = Aliases.in_data_dir(self.cfg.data_dir).effective() if getattr(self.cfg, "data_dir", "") else None
             intent = instant.match(
-                text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
+                text,
+                last_scroll=self.last_scroll,
+                now=self.clock.now(),
+                platform=self.platform,
+                app=app,
+                aliases=aliases,
             )
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
@@ -1119,6 +1231,13 @@ class Session:
         self.current = None
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
+        self._drain_queue()
+
+    def _drain_queue(self) -> None:
+        if not self.queued_requests or self.stopping or self.guard_tripped():
+            return
+        next_text = self.queued_requests.popleft()
+        asyncio.create_task(self.start(next_text, user=True))
 
     async def task_crashed(self, t, exc: Exception) -> None:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
@@ -1223,6 +1342,7 @@ class Session:
         self.current = None
         await self.publish_tasks()
         await self.label("Listening")
+        self._drain_queue()
 
     def _log_instant(self, kind, status, timings):
         # Omit arguments, client errors and the placeholder model timestamps from raw().
@@ -1386,7 +1506,12 @@ class Session:
             if self.frames_held is not None:
                 # The last frame may be stale: nothing acts on it.
                 return [self.held_message()]
-            await self.fresh()
+            # Non-visual workspace commands (`open "..."`, `files ...`, `shortcut "..."`)
+            # do not depend on a fresh screen frame unless Screen Recording is absent for UI clicks.
+            parsed = [parse_line(l) for l in lines]
+            non_visual = parsed and all(isinstance(c, Command) and c.verb in {"open", "files", "shortcut", "browser", "window", "media", "say", "wait"} for c in parsed)
+            if not non_visual:
+                await self.fresh()
             try:
                 return await self.brain().raw(lines)
             finally:
@@ -1435,6 +1560,7 @@ class Session:
 
     async def stop(self, notify=True):
         self.stopping = True
+        self.queued_requests.clear()
         try:
             cancelled = []
             tools = []
@@ -1471,6 +1597,73 @@ class Session:
             await self.label("Paused")
             await self.publish_tasks()
 
+    def trigger_store(self):
+        from ..tasks.triggers import TriggerStore, default_triggers_path
+
+        return TriggerStore(default_triggers_path(getattr(self.cfg, "data_dir", "") or None))
+
+    def ensure_headless(self):
+        from ..headless_browser import HeadlessBrowser
+
+        if self.headless is None:
+            self.headless = HeadlessBrowser(getattr(self.cfg, "data_dir", "") or None)
+        return self.headless
+
+    def dag_store(self):
+        from ..tasks.dag import DAGStore
+
+        return DAGStore(getattr(self.cfg, "data_dir", "") or None)
+
+    def draft_store(self):
+        from ..copilot_inbox import DraftStore
+
+        return DraftStore(getattr(self.cfg, "data_dir", "") or None)
+
+    def macro_store(self):
+        from ..tasks.macros import MacroStore
+
+        return MacroStore(getattr(self.cfg, "data_dir", "") or None)
+
+    def autonomy_store(self):
+        from ..safety.autonomy import AutonomyPolicyStore
+
+        return AutonomyPolicyStore(getattr(self.cfg, "data_dir", "") or None)
+
+    def ensure_watch(self):
+        from ..tasks.watch import WatchMonitor
+
+        if self.watch is None:
+            decider = get_decider(self.cfg.decider, self.cfg)
+
+            async def _on_match(job, _prob: float) -> None:
+                msg = f"Watch triggered: {job.condition}"
+                with suppress(Exception):
+                    await self.emit("say", text=msg[:240])
+                if self.live is not None:
+                    with suppress(Exception):
+                        await self.emit("live.transcript", role="agent", text=msg[:400], final=True)
+                        await self.live.backend.send_text(f"[Freefall watch] {msg}"[:400])
+
+            self.watch = WatchMonitor(self.ring.newest, decider.decide, _on_match)
+        return self.watch
+
+    async def confirm_action(self, summary: str) -> bool:
+        if not self.confirmations:
+            return True
+        key = uuid.uuid4().hex
+        await self.label("Waiting for you")
+        approved = await self.request(
+            key,
+            "confirm.request",
+            60,
+            confirm_id=key,
+            cmd_id=self.cmd_id,
+            summary=summary[:240],
+            countdown_s=60,
+        )
+        await self.label("Listening")
+        return approved is True
+
     async def close(self):
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
@@ -1478,6 +1671,11 @@ class Session:
             cleanup.callback(self.tasks.close)
             if self.capture:
                 cleanup.callback(self.capture.stop)
+            if self.watch is not None:
+                cleanup.push_async_callback(self.watch.stop)
+            cleanup.push_async_callback(self.swarm.stop_all)
+            if self.headless is not None:
+                cleanup.push_async_callback(self.headless.close)
             cleanup.push_async_callback(self.live_stop, notify=False)
             if self.warming and not self.warming.done():
                 self.warming.cancel()  # a half-started app-server is closed by shared_client

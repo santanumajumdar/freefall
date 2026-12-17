@@ -288,4 +288,15 @@ import Testing
         }
         #expect(answered == .secure(Self.secureField))
     }
+
+    @Test func privateModeAllowsPerAppAccessibilityWhenGlobalIsFalse() {
+        let (m, _) = mask { _ in .none }
+        m.trusted = { false }
+        m.trustedForApp = { $0 == 77 }
+        // Whole-screen capture still requires global trust.
+        #expect(m.verdict(.screen(front: 77)) == .hold(.noAccess))
+        // Private mode succeeds for the permitted app pid, and still blocks others.
+        #expect(m.verdict(.app(77)) == .mask([]))
+        #expect(m.verdict(.app(88)) == .hold(.noAccess))
+    }
 }

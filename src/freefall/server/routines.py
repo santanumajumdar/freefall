@@ -32,7 +32,7 @@ def catalog(data: dict) -> dict[str, Routine]:
 
 def match(routines: dict[str, Routine], text: str, *, exact: bool = False) -> Routine | None:
     verb, _, name = _key(text).partition(" ")
-    if verb != "run":
+    if verb not in ("run", "start"):
         return None
     # Speech transcription often adds a final period. Prefer the exact name.
     if exact or name in routines:

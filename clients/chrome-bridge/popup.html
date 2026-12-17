@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { font: 13px -apple-system, sans-serif; width: 260px; padding: 12px; margin: 0; }
+    input { width: 100%; box-sizing: border-box; margin: 6px 0; padding: 6px; }
+    button { width: 100%; padding: 6px; cursor: pointer; }
+    #status { margin-top: 8px; color: #555; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <strong>Freefall Browser Bridge</strong>
+  <input id="token" type="password" placeholder="Paste ~/.freefall/chrome-bridge.token" />
+  <button id="save">Save &amp; Connect</button>
+  <div id="status">Checking…</div>
+  <script src="popup.js"></script>
+</body>
+</html>

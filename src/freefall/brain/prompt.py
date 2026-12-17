@@ -131,7 +131,10 @@ _MAC_OPEN_LINES = """- To open an app or a folder, or to switch to an app, write
 - Prefer keyboard shortcuts inside an app: cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+n a new window or document."""
 OPEN_COMMAND_LINE = (
     'open "https://example.com" or open "mailto:user@example.com" (draft only, never sends; encode spaces as %20)\n'
-    'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
+    'open "Name"               (open an app or folder, or switch to an app: open "Safari", open "Downloads")\n'
+    'files list "Downloads"    (list non-hidden files and folders inside Desktop, Documents, Downloads, Pictures, Movies, or Music)\n'
+    'files mkdir "Downloads/Photos"  (create a subfolder inside those folders)\n'
+    'files move "Downloads" "Downloads/Photos" "images"  (move a file/folder, or all matching files by kind: images|documents|videos|audio|archives|all_files)\n'
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
 )
 

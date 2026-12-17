@@ -10,10 +10,15 @@ import Foundation
 /// `stop()` silences either engine at once (talk shortcut, Esc).
 public protocol SpeechEngine: AnyObject {
     var name: String { get }
+    var isSpeaking: Bool { get }
     /// Queue one line; lines play in order.
     func speak(_ text: String)
     /// Stop now and drop everything queued.
     func stop()
+}
+
+public extension SpeechEngine {
+    var isSpeaking: Bool { false }
 }
 
 /// What the user picked in Settings > Voice.
@@ -60,6 +65,7 @@ public enum Speech {
 
 public final class SystemSpeech: SpeechEngine {
     public let name = "system"
+    public var isSpeaking: Bool { synth.isSpeaking }
     let synth = AVSpeechSynthesizer()
     let voice: AVSpeechSynthesisVoice?
     let rate: Float
@@ -173,6 +179,13 @@ public final class OpenAISpeech: SpeechEngine {
         lock.unlock()
         sink.flush()
         fallback?.stop()
+    }
+
+    public var isSpeaking: Bool {
+        lock.lock()
+        let busy = worker != nil || !queue.isEmpty
+        lock.unlock()
+        return busy || (fallback?.isSpeaking == true)
     }
 
     func next(_ gen: Int) -> String? {

@@ -7,6 +7,9 @@ struct HistoryView: View {
     @ObservedObject var state: AppState
     @ViewState var selection: String?
     @ViewState var query = ""
+    @ViewState var savingRoutineFor: String?
+    @ViewState var routineName = ""
+    @ViewState var routineSavedNote: String?
 
     var filtered: [TaskRecord] {
         Self.filter(state.tasks, matching: query)
@@ -105,6 +108,29 @@ struct HistoryView: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(log, forType: .string)
                     }.buttonStyle(SecondaryButton())
+                    if t.routine != nil {
+                        Button("Save as Routine") {
+                            routineName = t.title
+                            savingRoutineFor = t.id
+                            routineSavedNote = nil
+                        }.buttonStyle(SecondaryButton())
+                    }
+                }
+                if savingRoutineFor == t.id, let plan = t.routine {
+                    HStack(spacing: 8) {
+                        TextField("Say \"run <name>\"", text: $routineName)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 260)
+                        Button("Save") {
+                            state.saveRoutine(name: routineName, plan: plan)
+                            routineSavedNote = "Saved — say “run \(routineName)”"
+                            savingRoutineFor = nil
+                        }.buttonStyle(PrimaryButton())
+                        Button("Cancel") { savingRoutineFor = nil }.buttonStyle(LinkButton())
+                    }
+                }
+                if let note = routineSavedNote {
+                    Text(note).font(T.caption).foregroundStyle(P.landed)
                 }
             }
             .padding(20)

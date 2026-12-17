@@ -57,19 +57,19 @@ struct OverlayRootView: View {
         ZStack(alignment: .topLeading) {
             Color.clear
             if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
-            if !pose.trail.isEmpty && !Theme.Motion.reduce {
+            if !pose.trail.isEmpty && Theme.Buddy.showTrail && !Theme.Motion.reduce {
                 Canvas { ctx, _ in
                     for d in pose.trail {
                         let p = local(d.point)
                         ctx.fill(Path(ellipseIn: CGRect(x: p.x - d.size / 2, y: p.y - d.size / 2, width: d.size, height: d.size)),
-                                 with: .color(Theme.Palette.canopy.opacity(d.alpha)))
+                                 with: .color(Theme.Palette.buddy.opacity(d.alpha)))
                     }
                 }
                 .allowsHitTesting(false)
             }
             if let r = model.ripple {
                 let k = max(0, (pose.time - r.time) / 0.6)
-                Circle().stroke(Theme.Palette.canopy, lineWidth: 2)
+                Circle().stroke(Theme.Palette.buddy, lineWidth: 2)
                     .frame(width: 26, height: 26)
                     .scaleEffect(0.4 + 1.2 * k)
                     .opacity(max(0, 0.7 * (1 - k)))
@@ -193,8 +193,19 @@ struct PillContent: View {
                 ConfirmPill(summary: c.summary, remaining: c.remaining(at: time), total: c.total, hovering: c.hoverStart != nil,
                             onApprove: { model.answerConfirm(true) }, onCancel: { model.answerConfirm(false) })
                     .onHover { model.hoverConfirm($0) }
-            } else if model.state != .idle && !model.labelText.isEmpty {
-                LabelPill(state: model.state, text: model.labelText, time: time, onStop: { model.onStop?() })
+            } else if model.state != .idle && !model.labelText.isEmpty || (model.takeoverAvailable && model.onTakeover != nil) {
+                HStack(spacing: 6) {
+                    if model.state != .idle && !model.labelText.isEmpty {
+                        LabelPill(state: model.state, text: model.labelText, time: time, onStop: { model.onStop?() })
+                    }
+                    if model.takeoverAvailable, let takeover = model.onTakeover {
+                        Button("Do it", action: takeover)
+                            .buttonStyle(PillTextButton(color: Theme.Palette.buddyDeep, filled: true))
+                            .frame(height: 26)
+                            .floatingSurface(Capsule(), material: .ultraThinMaterial)
+                            .accessibilityLabel("Do this step now")
+                    }
+                }
             }
         }
         .animation(Theme.Motion.snappy, value: model.state)

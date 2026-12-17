@@ -39,6 +39,11 @@ brain-only:
 open:
 	open app/build/Freefall.app
 
+install-app:
+	rm -rf /Applications/Freefall.app
+	ditto app/build/Freefall.app /Applications/Freefall.app
+	@echo "Installed /Applications/Freefall.app"
+
 $(PY):
 	scripts/install.sh --brain
 

@@ -188,3 +188,98 @@ public final class MicStreamer {
         for c in chunker.push(samples) { onChunk?(c) }
     }
 }
+
+/// Pure Swift energy VAD for local hands-free wake-word listening (24 kHz PCM16).
+/// Buffers pre-roll locally during silence so nothing is sent until speech starts.
+public struct EnergyGateVAD: Sendable {
+    public enum Event: Equatable, Sendable {
+        case started
+        case audio(Data)
+        case ended
+    }
+
+    public let sampleRate: Int
+    public let marginDb: Double
+    public let minDb: Double
+    public let startSamples: Int
+    public let hangoverSamples: Int
+    public let maxUtteranceSamples: Int
+    public let preRollChunks: Int
+
+    private var noiseDb: Double = -60.0
+    private var active = false
+    private var voicedSamples = 0
+    private var silentSamples = 0
+    private var utteranceSamples = 0
+    private var preRoll: [Data] = []
+
+    public init(sampleRate: Int = 24_000, marginDb: Double = 12.0, minDb: Double = -45.0,
+                startMs: Int = 120, hangoverMs: Int = 520, maxUtteranceMs: Int = 15_000,
+                preRollChunks: Int = 8) {
+        self.sampleRate = sampleRate
+        self.marginDb = marginDb
+        self.minDb = minDb
+        self.startSamples = sampleRate * startMs / 1000
+        self.hangoverSamples = sampleRate * hangoverMs / 1000
+        self.maxUtteranceSamples = sampleRate * maxUtteranceMs / 1000
+        self.preRollChunks = preRollChunks
+    }
+
+    public mutating func reset() {
+        active = false
+        voicedSamples = 0
+        silentSamples = 0
+        utteranceSamples = 0
+        preRoll.removeAll()
+    }
+
+    public mutating func feed(_ pcmChunk: Data) -> [Event] {
+        let count = pcmChunk.count / 2
+        guard count > 0 else { return [] }
+        let db = Self.dbfs(pcmChunk)
+        let voiced = db > max(minDb, noiseDb + marginDb)
+        if !active {
+            if !voiced { noiseDb = 0.95 * noiseDb + 0.05 * db }
+            preRoll.append(pcmChunk)
+            if preRoll.count > preRollChunks { preRoll.removeFirst() }
+            voicedSamples = voiced ? voicedSamples + count : 0
+            guard voicedSamples >= startSamples else { return [] }
+            active = true
+            silentSamples = 0
+            utteranceSamples = 0
+            var out: [Event] = [.started]
+            for pre in preRoll {
+                utteranceSamples += pre.count / 2
+                out.append(.audio(pre))
+            }
+            preRoll.removeAll()
+            return out
+        }
+
+        utteranceSamples += count
+        silentSamples = voiced ? 0 : silentSamples + count
+        if silentSamples >= hangoverSamples || utteranceSamples >= maxUtteranceSamples {
+            let events: [Event] = [.audio(pcmChunk), .ended]
+            reset()
+            return events
+        }
+        return [.audio(pcmChunk)]
+    }
+
+    public static func dbfs(_ pcm: Data) -> Double {
+        let n = pcm.count / 2
+        guard n > 0 else { return -120 }
+        let rms: Double = pcm.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var sum = 0.0
+            for i in 0..<n {
+                let lo = UInt16(bytes[2 * i])
+                let hi = UInt16(bytes[2 * i + 1]) << 8
+                let sample = Double(Int16(bitPattern: lo | hi)) / 32768.0
+                sum += sample * sample
+            }
+            return (sum / Double(n)).squareRoot()
+        }
+        return rms > 0 ? 20 * log10(rms) : -120
+    }
+}

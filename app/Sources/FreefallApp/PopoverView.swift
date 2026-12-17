@@ -7,6 +7,7 @@ struct PopoverView: View {
     @ObservedObject var state: AppState
     var openSettings: () -> Void = {}
     var openHistory: () -> Void = {}
+    var openAutomations: () -> Void = {}
     /// The tallest the box may be on the screen it opens on
     /// (`CommandBox.maxHeight`); nil for previews and `--shot` renders.
     var maximumHeight: CGFloat?
@@ -27,6 +28,9 @@ struct PopoverView: View {
     var body: some View {
         VStack(spacing: 0) {
             header.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 10)
+            if !state.missingPermissions.isEmpty {
+                permissionHealthBar(missing: state.missingPermissions).padding(.horizontal, 14).padding(.bottom, 8)
+            }
             if let note = state.brainNote, state.status != .connected {
                 brainProblem(note).padding(.horizontal, 14).padding(.bottom, 10)
             }
@@ -137,7 +141,12 @@ struct PopoverView: View {
         HStack(spacing: 6) {
             Circle().fill(P.canopy).frame(width: 6, height: 6)
             Text(state.sendingText).font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
+            if let badge = state.lastLatencyBadge {
+                Text(badge).font(T.caption.monospacedDigit()).foregroundStyle(P.ink3)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Capsule().fill(P.surfaceSunken))
+            }
         }
         .accessibilityElement(children: .combine)
     }
@@ -192,9 +201,13 @@ struct PopoverView: View {
     /// shortcut that already existed), plus the instant commands.
     var talkHint: some View {
         HStack(spacing: 6) {
-            Text("Hold").font(T.caption).foregroundStyle(P.ink2)
+            if state.handsFree && !state.live {
+                Text("Say “Hey Freefall” or hold").font(T.caption).foregroundStyle(P.ink2)
+            } else {
+                Text("Hold").font(T.caption).foregroundStyle(P.ink2)
+            }
             Keycap(text: state.companion.talk.display)
-            Text("to talk from any app").font(T.caption).foregroundStyle(P.ink2)
+            Text(state.handsFree && !state.live ? "to talk" : "to talk from any app").font(T.caption).foregroundStyle(P.ink2)
             Spacer(minLength: 4)
             Text("Instant: \u{201C}scroll down\u{201D}").font(T.caption).foregroundStyle(P.ink3).lineLimit(1)
                 .help("Instant commands need no model: " + Freefall.instantExamples.joined(separator: ", "))
@@ -246,9 +259,37 @@ struct PopoverView: View {
         }
     }
 
+    @ViewBuilder func permissionHealthBar(missing: [String]) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "shield.lefthalf.filled").font(.system(size: 10)).foregroundStyle(P.hold)
+            Text("Missing: \(missing.joined(separator: ", "))").font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
+            Spacer(minLength: 4)
+            Button("Fix") { openSettings() }.buttonStyle(LinkButton())
+        }
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.field).fill(P.surfaceSunken))
+    }
+
+    @ViewBuilder var liveCopilotHUD: some View {
+        if state.live {
+            VStack(alignment: .leading, spacing: 4) {
+                if let cap = state.liveCaption {
+                    Text(cap).font(T.caption).foregroundStyle(P.ink).lineLimit(2)
+                }
+                if let act = state.lastActionNote {
+                    Text(act).font(T.caption.monospacedDigit()).foregroundStyle(P.ink2).lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.field).fill(P.surfaceSunken))
+        }
+    }
+
     var mode: some View {
         VStack(alignment: .leading, spacing: 7) {
             liveToggle.padding(.bottom, 3)
+            liveCopilotHUD
             ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent)
             Text(BrainLaunch.provider(named: state.provider).scripted && state.mode != .guide
                  ? "The Demo model always runs as a dry run (or Guide): it plans and clicks nothing."
@@ -357,6 +398,7 @@ struct PopoverView: View {
     var footer: some View {
         HStack(spacing: 14) {
             Button("History", action: openHistory).buttonStyle(LinkButton())
+            Button("Automations", action: openAutomations).buttonStyle(LinkButton())
             Button("Settings", action: openSettings).buttonStyle(LinkButton())
             Spacer()
             Button("Quit") { NSApp.terminate(nil) }.buttonStyle(LinkButton())

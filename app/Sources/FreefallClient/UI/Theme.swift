@@ -13,10 +13,44 @@ public enum Theme {
     }
 
     public enum Palette {
+        public enum CursorPreset: String, CaseIterable, Codable, Sendable, Identifiable {
+            case lightSkyBlue = "Light Sky Blue"
+            case ember = "Ember Orange"
+            case emerald = "Emerald Green"
+            case violet = "Violet"
+            public var id: String { rawValue }
+        }
+
+        nonisolated(unsafe) public static var cursorPreset: CursorPreset = .lightSkyBlue
+
         public static let canopy = dynamic(0xFF6233, 0xFF7246)
         public static let canopyHi = dynamic(0xFF8F61, 0xFF9C73)
         public static let canopyDeep = dynamic(0xE34A1C, 0xF0582B)
         public static let canopySoft = dynamic(0xFF6233, 0xFF7246, la: 0.12, da: 0.16)
+        public static var buddy: Color {
+            switch cursorPreset {
+            case .lightSkyBlue: return dynamic(0x87CEFA, 0x92D5FF)
+            case .ember: return canopy
+            case .emerald: return dynamic(0x28C882, 0x3EDB96)
+            case .violet: return dynamic(0x9A7CFF, 0xAD94FF)
+            }
+        }
+        public static var buddyHi: Color {
+            switch cursorPreset {
+            case .lightSkyBlue: return dynamic(0xB3E2FF, 0xBCE8FF)
+            case .ember: return canopyHi
+            case .emerald: return dynamic(0x6EE7B0, 0x84F0BE)
+            case .violet: return dynamic(0xC2AEFF, 0xD1C2FF)
+            }
+        }
+        public static var buddyDeep: Color {
+            switch cursorPreset {
+            case .lightSkyBlue: return dynamic(0x52B3F0, 0x62C0FA)
+            case .ember: return canopyDeep
+            case .emerald: return dynamic(0x169C63, 0x24B577)
+            case .violet: return dynamic(0x7352E6, 0x8566F5)
+            }
+        }
         public static let sky = dynamic(0x5E9BFF, 0x7EAFFF)
         public static let hold = dynamic(0xF2A600, 0xFFBB2E)
         public static let holdDeep = dynamic(0xD48A00, 0xE8A010)
@@ -38,7 +72,7 @@ public enum Theme {
             switch s {
             case .waiting, .paused: return [Palette.hold.opacity(0.85), Palette.hold, Palette.holdDeep]
             case .error: return [Palette.cutaway.opacity(0.85), Palette.cutaway, Palette.cutaway]
-            default: return [Palette.canopyHi, Palette.canopy, Palette.canopyDeep]
+            default: return [Palette.buddyHi, Palette.buddy, Palette.buddyDeep]
             }
         }
         public static func body(for s: BuddyState) -> LinearGradient {
@@ -103,6 +137,7 @@ public enum Theme {
             public var factor: Double { self == .slow ? 0.65 : self == .fast ? 1.6 : 1 }
         }
         nonisolated(unsafe) public static var speed: Speed = .normal
+        nonisolated(unsafe) public static var showTrail: Bool = true
         public static func arcLift(_ d: CGFloat) -> CGFloat { min(d * 0.22, 110) }
         public static let trailSamples = 12
         public static let trailStep: Double = 0.022
@@ -149,7 +184,7 @@ public enum BuddyState: String, CaseIterable, Sendable {
         case .waiting, .paused: return Theme.Palette.hold
         case .error: return Theme.Palette.cutaway
         case .done: return Theme.Palette.landed
-        default: return Theme.Palette.canopy
+        default: return Theme.Palette.buddy
         }
     }
 }

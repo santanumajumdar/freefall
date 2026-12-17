@@ -864,6 +864,56 @@ class SafetyGate:
         return None
 
     def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+        if cmd.verb == "shortcut":
+            return Verdict("confirm", f"runs Apple Shortcut {cmd.args.get('name', '')!r}")
+        if cmd.verb == "files":
+            from ..files import FileOpError, resolve_user_path
+
+            op = cmd.args.get("op")
+            try:
+                if op in {"list", "mkdir", "stage"}:
+                    resolve_user_path(cmd.args.get("path", ""), allow_root_exact=True)
+                    return Verdict("allow", f"safe user-folder {op}")
+                if op == "move":
+                    kind = cmd.args.get("kind", "")
+                    resolve_user_path(cmd.args.get("src", ""), allow_root_exact=bool(kind))
+                    resolve_user_path(cmd.args.get("dest", ""), allow_root_exact=True)
+                    return Verdict("allow", "safe user-folder move (no delete or overwrite)")
+            except FileOpError as exc:
+                return Verdict("deny", str(exc))
+            return Verdict("deny", "unknown files operation")
+        if cmd.verb in {"window", "media"}:
+            return Verdict("allow", f"safe native {cmd.verb} action")
+        if cmd.verb == "browser":
+            op = cmd.args.get("op")
+            if op == "dom_fill":
+                if v := self.text_rules(cmd.args.get("text", "")):
+                    return v
+                target_field = cmd.args.get("target", "")
+                if SENSITIVE_FIELD.search(target_field) or risky(target_field):
+                    return Verdict("confirm", f"fills sensitive browser field {target_field!r}")
+            elif op == "dom_fill_batch":
+                fields = cmd.args.get("fields", [])
+                for item in fields:
+                    t = str(item.get("target", ""))
+                    if v := self.text_rules(str(item.get("text", ""))):
+                        return v
+                    if SENSITIVE_FIELD.search(t) or risky(t):
+                        return Verdict("confirm", f"fills sensitive browser field {t!r}")
+                return Verdict("confirm", f"auto-fills {len(fields)} browser form field(s)")
+            elif op == "dom_click":
+                target = cmd.args.get("target", "")
+                if risky(target) or SENSITIVE_FIELD.search(target):
+                    return Verdict("confirm", f"clicks risky browser control {target!r}")
+            elif op == "tab_close":
+                return Verdict("confirm", "closes a browser tab")
+            elif op in {"tab_open", "tab_new"}:
+                url = cmd.args.get("url", "")
+                if not re.match(r"^https?://", url, re.I):
+                    return Verdict("deny", "only http/https URLs are allowed")
+            elif op in {"page_scroll", "page_media", "nav_back", "nav_forward", "nav_reload", "tab_list", "tab_switch", "page_read"}:
+                return Verdict("allow", f"safe browser {op}")
+            return None
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
             v = self.text_rules(text)

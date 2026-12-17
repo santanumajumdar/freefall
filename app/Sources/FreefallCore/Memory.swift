@@ -16,12 +16,43 @@ public final class MemoryStore {
         }
     }
 
+    public enum Category: String, CaseIterable, Sendable, Identifiable {
+        case preference = "Preference"
+        case preferredApp = "Preferred App"
+        case frequentLink = "Frequent Link"
+        case person = "Person"
+        case folder = "Folder"
+        public var id: String { rawValue }
+    }
+
     public struct Contents: Codable, Equatable, Sendable {
-        public var version = 1
+        public var version = 2
         public var tasks: [Entry] = []
         public var preferences: [Entry] = []
+        public var preferredApps: [Entry] = []
+        public var frequentLinks: [Entry] = []
+        public var people: [Entry] = []
+        public var folders: [Entry] = []
         public init() {}
-        public var isEmpty: Bool { tasks.isEmpty && preferences.isEmpty }
+        public var isEmpty: Bool {
+            tasks.isEmpty && preferences.isEmpty && preferredApps.isEmpty
+                && frequentLinks.isEmpty && people.isEmpty && folders.isEmpty
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case version, tasks, preferences, preferredApps, frequentLinks, people, folders
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+            tasks = try c.decodeIfPresent([Entry].self, forKey: .tasks) ?? []
+            preferences = try c.decodeIfPresent([Entry].self, forKey: .preferences) ?? []
+            preferredApps = try c.decodeIfPresent([Entry].self, forKey: .preferredApps) ?? []
+            frequentLinks = try c.decodeIfPresent([Entry].self, forKey: .frequentLinks) ?? []
+            people = try c.decodeIfPresent([Entry].self, forKey: .people) ?? []
+            folders = try c.decodeIfPresent([Entry].self, forKey: .folders) ?? []
+        }
     }
 
     public static let maxTasks = 12
@@ -61,6 +92,42 @@ public final class MemoryStore {
         try? save()
     }
 
+    public func add(_ text: String, category: Category, at now: Date = Date()) {
+        guard let cleanText = Self.clean(text) else { return }
+        let entry = Entry(text: cleanText, at: now)
+        func insert(_ list: inout [Entry]) {
+            list.removeAll { $0.text.caseInsensitiveCompare(cleanText) == .orderedSame }
+            list.insert(entry, at: 0)
+            list = Array(list.prefix(Self.maxPreferences))
+        }
+        switch category {
+        case .preference: insert(&contents.preferences)
+        case .preferredApp: insert(&contents.preferredApps)
+        case .frequentLink: insert(&contents.frequentLinks)
+        case .person: insert(&contents.people)
+        case .folder: insert(&contents.folders)
+        }
+        try? save()
+    }
+
+    public func remove(id: String, category: Category? = nil) {
+        switch category {
+        case .preference: contents.preferences.removeAll { $0.id == id }
+        case .preferredApp: contents.preferredApps.removeAll { $0.id == id }
+        case .frequentLink: contents.frequentLinks.removeAll { $0.id == id }
+        case .person: contents.people.removeAll { $0.id == id }
+        case .folder: contents.folders.removeAll { $0.id == id }
+        case nil:
+            contents.tasks.removeAll { $0.id == id }
+            contents.preferences.removeAll { $0.id == id }
+            contents.preferredApps.removeAll { $0.id == id }
+            contents.frequentLinks.removeAll { $0.id == id }
+            contents.people.removeAll { $0.id == id }
+            contents.folders.removeAll { $0.id == id }
+        }
+        try? save()
+    }
+
     public func clear() throws {
         contents = Contents()
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
@@ -96,6 +163,10 @@ public final class MemoryStore {
     public static func context(_ c: Contents) -> String {
         guard !c.isEmpty else { return "" }
         var lines: [String] = []
+        if !c.preferredApps.isEmpty { lines.append("Preferred apps: " + c.preferredApps.map(\.text).joined(separator: " | ")) }
+        if !c.frequentLinks.isEmpty { lines.append("Frequent links: " + c.frequentLinks.map(\.text).joined(separator: " | ")) }
+        if !c.people.isEmpty { lines.append("People: " + c.people.map(\.text).joined(separator: " | ")) }
+        if !c.folders.isEmpty { lines.append("Folders: " + c.folders.map(\.text).joined(separator: " | ")) }
         if !c.preferences.isEmpty { lines.append("Stated preferences: " + c.preferences.map(\.text).joined(separator: " | ")) }
         if !c.tasks.isEmpty { lines.append("Recent tasks (newest first): " + c.tasks.map(\.text).joined(separator: " | ")) }
         return lines.joined(separator: "\n").prefixScalars(maxContextChars)  // well under WireLimits.memoryChars

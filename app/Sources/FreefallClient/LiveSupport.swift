@@ -189,14 +189,34 @@ extension String {
 }
 
 /// Plays the live agent's voice (PCM16 24 kHz mono chunks) as it streams in.
-public final class VoicePlayer {
+public final class VoicePlayer: @unchecked Sendable {
     let engine = AVAudioEngine()
     let node = AVAudioPlayerNode()
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+    private let engineLock = NSLock()
+    private let pendingLock = NSLock()
     var started = false
+    private var pendingBuffers = 0
+    private var generation: UInt64 = 0
+    private var lastEndedAt: CFAbsoluteTime = 0
+    /// Extra quiet window after playback ends so room reverb doesn't re-trigger VAD.
+    public var echoTail: TimeInterval = 0.35
     public var onLevel: ((Double) -> Void)?
 
     public init() {}
+
+    /// True while audio buffers are actively playing out of the speaker.
+    public var isPlaying: Bool {
+        pendingLock.withLock { pendingBuffers > 0 }
+    }
+
+    /// True during active speaker playback plus `echoTail` seconds afterwards.
+    public var isSuppressingEcho: Bool {
+        pendingLock.withLock {
+            if pendingBuffers > 0 { return true }
+            return lastEndedAt > 0 && (CFAbsoluteTimeGetCurrent() - lastEndedAt) < echoTail
+        }
+    }
 
     public func play(_ pcm: Data) {
         let n = pcm.count / 2
@@ -207,27 +227,55 @@ public final class VoicePlayer {
         let dst = buf.floatChannelData![0]
         for i in 0..<n { dst[i] = Float(Int16(littleEndian: samples[i])) / 32768 }
         onLevel?(AudioLevel.level(samples))
-        if !started {
-            engine.attach(node)
-            engine.connect(node, to: engine.mainMixerNode, format: format)
-            do { try engine.start() } catch { return }
-            node.play()
-            started = true
+
+        engineLock.withLock {
+            if !started {
+                engine.attach(node)
+                engine.connect(node, to: engine.mainMixerNode, format: format)
+                do { try engine.start() } catch { return }
+                node.play()
+                started = true
+            }
+            let gen = pendingLock.withLock { () -> UInt64 in
+                pendingBuffers += 1
+                return generation
+            }
+            node.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                guard let self else { return }
+                self.pendingLock.withLock {
+                    guard self.generation == gen else { return }
+                    if self.pendingBuffers > 0 { self.pendingBuffers -= 1 }
+                    if self.pendingBuffers == 0 { self.lastEndedAt = CFAbsoluteTimeGetCurrent() }
+                }
+            }
         }
-        node.scheduleBuffer(buf)
     }
 
     /// Barge-in: drop whatever is still queued.
     public func flush() {
-        guard started else { return }
-        node.stop()
-        node.play()
+        engineLock.withLock {
+            pendingLock.withLock {
+                generation &+= 1
+                pendingBuffers = 0
+                lastEndedAt = 0
+            }
+            guard started else { return }
+            node.stop()
+            node.play()
+        }
     }
 
     public func stop() {
-        guard started else { return }
-        node.stop()
-        engine.stop()
-        started = false
+        engineLock.withLock {
+            pendingLock.withLock {
+                generation &+= 1
+                pendingBuffers = 0
+                lastEndedAt = 0
+            }
+            guard started else { return }
+            node.stop()
+            engine.stop()
+            started = false
+        }
     }
 }

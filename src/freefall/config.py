@@ -95,8 +95,13 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Where the screen and the voice go: a cloned repo must not pick
         # another company than the one the user chose.
         "provider",
+        "fast_planner",
+        "escalation_planner",
         "stt",
         "stt_early",
+        "wake_word",
+        "browser_bridge",
+        "browser_bridge_port",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
         "live_provider",
@@ -253,6 +258,15 @@ class Config:
     # (audio/early.py). "auto": only when speech-to-text stays on this
     # computer; "on": any vendor (a cloud service may be called twice); "off".
     stt_early: str = "auto"
+    # Optional fast AX-only text planner for Tier-2 hybrid routing ("" = disabled).
+    fast_planner: str = ""
+    # Optional stronger reasoning planner used after repeated failed/no-effect turns ("" = disabled).
+    escalation_planner: str = ""
+    # Optional wake phrase for local hands-free voice ("" = disabled).
+    wake_word: str = ""
+    # Authenticated local Chrome semantic bridge (clients/chrome-bridge).
+    browser_bridge: bool = True
+    browser_bridge_port: int = 8766
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-4-live"

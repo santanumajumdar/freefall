@@ -69,6 +69,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     }
 
     var trusted: () -> Bool = { AXIsProcessTrusted() }
+    var trustedForApp: (pid_t) -> Bool = { AXPermission.canAccess(pid: $0) }
     var focused: (Scope) -> FocusedField = { SecureFieldMask.probeFocused($0) }
     var scan: (pid_t) -> Scan = { SecureFieldMask.scanSecure(pid: $0) }
     /// A check of one web page (by `identity`) for password fields.
@@ -91,9 +92,10 @@ public final class SecureFieldMask: @unchecked Sendable {
     private var pageChecks: [Int: (at: Double, result: PageCheck)] = [:]
     private var pageChecking = Set<Int>()
     private var trust: (at: Double, ok: Bool)?
+    private var appTrust: [pid_t: (at: Double, ok: Bool)] = [:]
 
     public func verdict(_ scope: Scope) -> Verdict {
-        guard isTrusted() else { return .hold(.noAccess) }
+        guard isTrusted(for: scope) else { return .hold(.noAccess) }
         var out: [CGRect]
         var webPage: Int?
         switch focused(scope) {
@@ -171,13 +173,23 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
     }
 
-    private func isTrusted() -> Bool {
+    private func isTrusted(for scope: Scope) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let t = now()
-        if let trust, t - trust.at < 1 { return trust.ok }
-        let ok = trusted()
-        trust = (t, ok)
+        if let trust, t - trust.at < 1 {
+            if trust.ok { return true }
+            if case .screen = scope { return false }
+        } else {
+            let ok = trusted()
+            trust = (t, ok)
+            if ok { return true }
+            if case .screen = scope { return false }
+        }
+        guard case .app(let pid) = scope else { return false }
+        if let cached = appTrust[pid], t - cached.at < 1 { return cached.ok }
+        let ok = trustedForApp(pid)
+        appTrust[pid] = (t, ok)
         return ok
     }
 

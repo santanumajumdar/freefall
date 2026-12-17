@@ -107,6 +107,41 @@ struct SettingsView: View {
                     Text("Fast").tag(Theme.Buddy.Speed.fast)
                 }
                 .pickerStyle(.segmented)
+                Picker("Cursor color", selection: $state.cursorColorPreset) {
+                    ForEach(Theme.Palette.CursorPreset.allCases) { p in Text(p.rawValue).tag(p) }
+                }
+                Toggle("Show cursor flight trail", isOn: $state.cursorTrail)
+            }
+            Section(header: FormHeader("Smart profiles & displays")) {
+                Toggle(isOn: $state.autoFollowDisplay) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auto-follow active display")
+                        Text("Automatically stream whichever screen holds your mouse pointer.")
+                            .font(T.callout).foregroundStyle(P.ink2)
+                    }
+                }
+                Toggle(isOn: $state.autoVoiceProfile) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auto-switch local speech when Live turns on")
+                        Text("Pauses on-device Whisper while Live is active and restores it when Live ends.")
+                            .font(T.callout).foregroundStyle(P.ink2)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Per-app mode rules (App=drive|background|guide)").font(T.callout)
+                    TextField("Chrome=drive, 1Password=guide", text: $state.appModeRulesText)
+                        .font(T.mono)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+            Section(header: FormHeader("Chrome Semantic Bridge")) {
+                HStack(spacing: 8) {
+                    Button("Open Extension Folder") { state.openChromeBridgeFolder() }
+                    Button("Copy Bridge Token") { state.copyChromeBridgeToken() }
+                }
+                if let note = state.chromeBridgeNote {
+                    Text(note).font(T.callout).foregroundStyle(P.ink2)
+                }
             }
             startupSection
             safetySection
@@ -222,6 +257,8 @@ struct SettingsView: View {
                 } else {
                     HStack {
                         SecureField("Paste the key", text: $keyDraft.value)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minWidth: 200)
                         Button("Save") {
                             if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) {
                                 state.keySaved(account: keyAccount)
@@ -275,12 +312,15 @@ struct SettingsView: View {
                 permissionRow("Screen Recording", CGPreflightScreenCaptureAccess()) {
                     PermissionsModel.open("Privacy_ScreenCapture")
                 }
-                permissionRow("Accessibility", AXIsProcessTrusted()) {
+                permissionRow("Accessibility",
+                              state.captureMode == .app
+                                  ? AXPermission.canAccess(appName: state.sharedApp)
+                                  : AXIsProcessTrusted()) {
                     PermissionsModel.open("Privacy_Accessibility")
                 }
                 permissionRow("Microphone", mic.status == .authorized,
                               button: mic.status == .notDetermined ? "Allow" : "Open") {
-                    Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
+                    Task { @MainActor in await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
                 }
                 .disabled(mic.requesting)
                 .onAppear { mic.refresh() }
@@ -359,6 +399,13 @@ struct SettingsView: View {
                     .font(T.callout).foregroundStyle(P.ink2)
             }
             Section(header: FormHeader("Speech to text")) {
+                Toggle(isOn: Binding(get: { state.handsFree }, set: { on in state.setHandsFree(on) })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Hands-free wake word (“Hey Freefall”)")
+                        Text("Listen on this Mac with energy VAD and run when you say “Hey Freefall …” — works with local speech models without Live mode.")
+                            .font(T.callout).foregroundStyle(P.ink2)
+                    }
+                }
                 Toggle(isOn: Binding(get: { state.voiceLocal }, set: { on in state.setVoiceLocal(on) })) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Voice stays on this Mac")
@@ -450,6 +497,27 @@ struct SettingsView: View {
     }
 
     @ViewState var memoryContents = MemoryStore.Contents()
+    @ViewState var newMemoryText = ""
+    @ViewState var newMemoryCategory: MemoryStore.Category = .preference
+
+    @ViewBuilder
+    func memoryRows(_ title: String, _ entries: [MemoryStore.Entry], category: MemoryStore.Category?) -> some View {
+        ForEach(entries) { e in
+            LabeledContent(title) {
+                HStack(spacing: 6) {
+                    Text(e.text).font(T.callout).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                    Button {
+                        state.removeMemory(id: e.id, category: category)
+                        memoryContents = state.memory.load()
+                    } label: {
+                        Image(systemName: "xmark.circle").font(.system(size: 11)).foregroundStyle(P.ink3)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Remove \(title)")
+                }
+            }
+        }
+    }
 
     var memorySection: some View {
         Section(header: FormHeader("Memory")) {
@@ -460,15 +528,32 @@ struct SettingsView: View {
                         .font(T.callout).foregroundStyle(P.ink2)
                 }
             }
+            HStack(spacing: 8) {
+                Picker("", selection: $newMemoryCategory) {
+                    ForEach(MemoryStore.Category.allCases) { c in Text(c.rawValue).tag(c) }
+                }
+                .labelsHidden()
+                .frame(width: 130)
+                TextField("Add context (e.g. Chrome for work)", text: $newMemoryText)
+                    .textFieldStyle(.roundedBorder)
+                Button("Add") {
+                    let text = newMemoryText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { return }
+                    state.addMemory(text, category: newMemoryCategory)
+                    newMemoryText = ""
+                    memoryContents = state.memory.load()
+                }
+                .disabled(newMemoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
             if memoryContents.isEmpty {
                 Text("Nothing remembered yet.").font(T.callout).foregroundStyle(P.ink3)
             } else {
-                ForEach(memoryContents.preferences) { e in
-                    LabeledContent("Preference") { Text(e.text).font(T.callout).lineLimit(2).textSelection(.enabled) }
-                }
-                ForEach(memoryContents.tasks) { e in
-                    LabeledContent("Task") { Text(e.text).font(T.callout).lineLimit(1).truncationMode(.middle).textSelection(.enabled) }
-                }
+                memoryRows("Preferred App", memoryContents.preferredApps, category: .preferredApp)
+                memoryRows("Link", memoryContents.frequentLinks, category: .frequentLink)
+                memoryRows("Person", memoryContents.people, category: .person)
+                memoryRows("Folder", memoryContents.folders, category: .folder)
+                memoryRows("Preference", memoryContents.preferences, category: .preference)
+                memoryRows("Task", memoryContents.tasks, category: nil)
             }
             Button("Clear memory") {
                 state.clearMemory()

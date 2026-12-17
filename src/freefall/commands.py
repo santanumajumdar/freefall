@@ -34,6 +34,7 @@ not start with a verb are ignored (kept in `LineParser.prose`).
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Union
@@ -65,6 +66,11 @@ VERBS = {
     "open",
     "ink",
     "copy",
+    "shortcut",
+    "browser",
+    "files",
+    "window",
+    "media",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -85,7 +91,7 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy", "shortcut", "browser", "files", "window", "media"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -256,6 +262,38 @@ def _unterminated_quote(text: str) -> bool:
             return False
         i += 1
     return True
+
+
+def _split_quoted_args(text: str) -> list[str]:
+    """Split one to three space-separated quoted strings (`"a" "b" "c"`)."""
+    s = text.strip()
+    out: list[str] = []
+    i = 0
+    while i < len(s):
+        while i < len(s) and s[i].isspace():
+            i += 1
+        if i >= len(s):
+            break
+        q = s[i]
+        if q not in "\"'":
+            raise ValueError("arguments must be quoted strings")
+        j = i + 1
+        end_idx = None
+        while j < len(s):
+            if s[j] == "\\":
+                j += 2
+                continue
+            if s[j] == q:
+                end_idx = j
+                break
+            j += 1
+        if end_idx is None:
+            raise ValueError("unterminated quoted string")
+        out.append(_unquote(s[i : end_idx + 1]))
+        i = end_idx + 1
+        if i < len(s) and not s[i].isspace():
+            raise ValueError("expected space between quoted arguments")
+    return out
 
 
 def _clean(line: str) -> str:
@@ -532,6 +570,175 @@ def parse_line(
         if not 0 <= v[0] <= MAX_WAIT_MS:
             return bad(f"wait must be 0-{MAX_WAIT_MS} ms")
         return Command("wait", {"ms": v[0]}, raw, index)
+
+    if verb == "browser":
+        b_rest = rest.strip()
+        if not b_rest:
+            return None if verb_word[0].isupper() else bad("browser needs tabs|tab|click|fill|read|scroll|open|new_tab|close|back|forward|reload|media")
+        op, _, tail = b_rest.partition(" ")
+        op = op.lower()
+        tail = tail.strip()
+        if op in {"tabs", "read", "back", "forward", "reload"}:
+            if tail:
+                return bad(f"browser {op} takes no arguments")
+            op_map = {"tabs": "tab_list", "read": "page_read", "back": "nav_back", "forward": "nav_forward", "reload": "nav_reload"}
+            return Command("browser", {"op": op_map[op]}, raw, index)
+        if op == "close":
+            if not tail:
+                return Command("browser", {"op": "tab_close"}, raw, index)
+            if _unterminated_quote(tail) or not (len(tail) >= 2 and tail[0] in "\"'" and tail[-1] == tail[0]):
+                return bad('browser close takes no argument or a quoted tab target')
+            arg = _unquote(tail)
+            return Command("browser", {"op": "tab_close", "query": arg}, raw, index)
+        if op in {"tab", "click", "scroll", "open", "new_tab", "media"}:
+            if _unterminated_quote(tail):
+                return bad("unterminated quoted string")
+            if not (len(tail) >= 2 and tail[0] in "\"'" and tail[-1] == tail[0]):
+                return bad(f'browser {op} needs a quoted target: browser {op} "..."')
+            arg = _unquote(tail)
+            if not arg.strip() or len(arg) > 200 or not arg.isprintable():
+                return bad(f"browser {op} needs 1-200 printable chars")
+            if op == "scroll":
+                direction = arg.strip().lower()
+                if direction not in {"down", "up", "top", "bottom"}:
+                    return bad('browser scroll needs "down", "up", "top", or "bottom"')
+                return Command("browser", {"op": "page_scroll", "direction": direction}, raw, index)
+            if op == "media":
+                act_name = arg.strip().lower()
+                if act_name not in {"play_pause", "mute", "skip_ad", "next", "seek_forward", "seek_back"}:
+                    return bad("browser media needs play_pause|mute|skip_ad|next|seek_forward|seek_back")
+                return Command("browser", {"op": "page_media", "action": act_name}, raw, index)
+            if op in {"open", "new_tab"}:
+                return Command("browser", {"op": "tab_open" if op == "open" else "tab_new", "url": arg}, raw, index)
+            key = "query" if op == "tab" else "target"
+            return Command("browser", {"op": "tab_switch" if op == "tab" else "dom_click", key: arg}, raw, index)
+        if op == "fill":
+            if not tail or tail[0] not in "\"'":
+                return bad('browser fill needs two quoted strings: browser fill "field" "text"')
+            q = tail[0]
+            esc = False
+            end_idx = None
+            for i, ch in enumerate(tail[1:], 1):
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == q:
+                    end_idx = i
+                    break
+            if end_idx is None:
+                return bad("unterminated quoted string")
+            target_field = _unquote(tail[: end_idx + 1])
+            val_raw = tail[end_idx + 1 :].strip()
+            if _unterminated_quote(val_raw):
+                return bad("unterminated quoted string")
+            if not (len(val_raw) >= 2 and val_raw[0] in "\"'" and val_raw[-1] == val_raw[0]):
+                return bad('browser fill needs two quoted strings: browser fill "field" "text"')
+            text_val = _unquote(val_raw)
+            if not target_field.strip() or len(target_field) > 200 or len(text_val) > MAX_TYPE_CHARS:
+                return bad("browser fill arguments exceed limits")
+            return Command("browser", {"op": "dom_fill", "target": target_field, "text": text_val}, raw, index)
+        if op == "fill_batch":
+            try:
+                pairs = json.loads(tail) if tail else []
+            except Exception:
+                return bad("browser fill_batch needs valid JSON fields array")
+            if not isinstance(pairs, list) or not pairs or len(pairs) > 20:
+                return bad("browser fill_batch needs 1-20 field pairs")
+            cleaned = []
+            for item in pairs:
+                if not isinstance(item, dict):
+                    return bad("invalid batch field entry")
+                t = str(item.get("target", "")).strip()
+                v = str(item.get("text", ""))
+                if not t or len(t) > 200 or len(v) > MAX_TYPE_CHARS:
+                    return bad("browser fill_batch field exceeds limits")
+                cleaned.append({"target": t, "text": v})
+            return Command("browser", {"op": "dom_fill_batch", "fields": cleaned}, raw, index)
+        return bad("browser needs tabs|tab|click|fill|fill_batch|read|scroll|open|new_tab|close|back|forward|reload|media")
+
+    if verb == "files":
+        f_rest = rest.strip()
+        if not f_rest:
+            return None if verb_word[0].isupper() else bad("files needs list|mkdir|move")
+        op, _, tail = f_rest.partition(" ")
+        op = op.lower()
+        tail = tail.strip()
+        try:
+            parts = _split_quoted_args(tail)
+        except ValueError as exc:
+            return bad(str(exc))
+        if op in {"list", "mkdir"}:
+            if len(parts) != 1 or not parts[0].strip():
+                return bad(f'files {op} needs one quoted path: files {op} "Downloads"')
+            return Command("files", {"op": op, "path": parts[0]}, raw, index)
+        if op == "stage":
+            if len(parts) not in (1, 2) or not parts[0].strip():
+                return bad('files stage needs "folder" ["kind"]')
+            args_stage: dict[str, Any] = {"op": "stage", "path": parts[0]}
+            if len(parts) == 2 and parts[1].strip():
+                args_stage["kind"] = parts[1].strip()
+            return Command("files", args_stage, raw, index)
+        if op == "move":
+            if len(parts) not in (2, 3) or not parts[0].strip() or not parts[1].strip():
+                return bad('files move needs "src" "dest" ["kind"]')
+            args: dict[str, Any] = {"op": "move", "src": parts[0], "dest": parts[1]}
+            if len(parts) == 3 and parts[2].strip():
+                args["kind"] = parts[2].strip()
+            return Command("files", args, raw, index)
+        return bad("files needs list|mkdir|move|stage")
+
+    if verb == "window":
+        w_rest = rest.strip()
+        if not w_rest:
+            return None if verb_word[0].isupper() else bad("window needs left|right|center|maximize|minimize")
+        action = _unquote(w_rest).strip().lower()
+        if action not in {"left", "right", "center", "maximize", "minimize"}:
+            return bad("window needs left|right|center|maximize|minimize")
+        return Command("window", {"action": action}, raw, index)
+
+    if verb == "media":
+        m_rest = rest.strip()
+        if not m_rest:
+            return None if verb_word[0].isupper() else bad("media needs play_pause|volume_up|volume_down|mute|next|previous")
+        action = _unquote(m_rest).strip().lower()
+        if action not in {"play_pause", "volume_up", "volume_down", "mute", "next", "previous"}:
+            return bad("media needs play_pause|volume_up|volume_down|mute|next|previous")
+        return Command("media", {"action": action}, raw, index)
+
+    if verb == "shortcut":
+        s_rest = rest.strip()
+        if not s_rest:
+            return None if verb_word[0].isupper() else bad("shortcut needs a quoted name")
+        if s_rest[0] not in "\"'":
+            return None if verb_word[0].isupper() else bad("shortcut needs a quoted name")
+        q = s_rest[0]
+        esc = False
+        end_idx = None
+        for i, ch in enumerate(s_rest[1:], 1):
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == q:
+                end_idx = i
+                break
+        if end_idx is None:
+            return bad("unterminated quoted string")
+        name = _unquote(s_rest[: end_idx + 1])
+        if not name.strip() or len(name) > 120 or "/" in name or not name.isprintable():
+            return bad("shortcut needs a valid name (1-120 printable chars)")
+        tail = s_rest[end_idx + 1 :].strip()
+        if not tail:
+            return Command("shortcut", {"name": name}, raw, index)
+        if _unterminated_quote(tail):
+            return bad("unterminated quoted string")
+        if not (len(tail) >= 2 and tail[0] in "\"'" and tail[-1] == tail[0]):
+            return bad("shortcut optional input must be a quoted string")
+        inp = _unquote(tail)
+        if len(inp) > MAX_TYPE_CHARS:
+            return bad("shortcut input too long")
+        return Command("shortcut", {"name": name, "input": inp}, raw, index)
 
     if verb == "task":
         sub, _, tail = rest.partition(" ")

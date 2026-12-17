@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ..commands import MUTATING, Command, command_element, element_dialog, element_name, parse_line, quote
@@ -167,3 +171,78 @@ class Recording:
         if not all(_public_line(s.label, 200) for s in self.steps if s.role):
             return None
         return Routine(self.request, self.target, tuple(self.steps))
+
+
+class RoutineStore:
+    """Owner-only JSON store of named portable routines (`~/.freefall/routines.json`)."""
+
+    FILE_NAME = "routines.json"
+    MAX_ROUTINES = 32
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path).expanduser()
+
+    @classmethod
+    def in_data_dir(cls, data_dir: str | Path) -> RoutineStore:
+        return cls(Path(data_dir).expanduser() / cls.FILE_NAME)
+
+    @staticmethod
+    def key(name: str) -> str:
+        return " ".join((name or "").split()).casefold()
+
+    def all(self) -> dict[str, Routine]:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, ValueError):
+            return {}
+        rows = raw.get("routines") if isinstance(raw, dict) else None
+        if not isinstance(rows, list):
+            return {}
+        out: dict[str, Routine] = {}
+        for row in rows[: self.MAX_ROUTINES]:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("name")
+            plan = row.get("plan")
+            if not isinstance(name, str) or not _public_line(name, 80) or not isinstance(plan, dict):
+                continue
+            try:
+                out[self.key(name)] = Routine.read(plan)
+            except ValueError:
+                continue
+        return out
+
+    def save_all(self, routines: dict[str, Routine]) -> None:
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        rows = [{"name": name, "plan": routine.payload()} for name, routine in list(routines.items())[: self.MAX_ROUTINES]]
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "routines": rows}, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
+    def add(self, name: str, routine: Routine) -> str:
+        k = self.key(name)
+        if not k or not _public_line(name, 80):
+            raise ValueError("invalid routine name")
+        cur = self.all()
+        if k not in cur and len(cur) >= self.MAX_ROUTINES:
+            raise ValueError("routine limit reached")
+        cur[k] = routine
+        self.save_all(cur)
+        return k
+
+    def remove(self, name: str) -> str | None:
+        k = self.key(name)
+        cur = self.all()
+        if k not in cur:
+            return None
+        del cur[k]
+        self.save_all(cur)
+        return k
+
+    def clear(self) -> None:
+        self.path.unlink(missing_ok=True)

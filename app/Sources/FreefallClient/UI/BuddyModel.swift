@@ -98,6 +98,7 @@ public final class BuddyModel: ObservableObject {
     @Published public var micLevel: Double = 0
     @Published public var ink: [Ink] = []
     @Published public var visible = true
+    @Published public var takeoverAvailable = false
     @Published public private(set) var burstStart: Double?
     @Published public private(set) var ripple: (point: CGPoint, time: Double)? {
         didSet {}
@@ -107,6 +108,7 @@ public final class BuddyModel: ObservableObject {
     /// Global frame of the visible pill (for click routing), set by the view.
     public var pillRect: CGRect?
     public var onStop: (() -> Void)?
+    public var onTakeover: (() -> Void)?
     public var onConfirm: ((String, Bool) -> Void)?
 
     var flight: Flight?
@@ -142,6 +144,7 @@ public final class BuddyModel: ObservableObject {
         }
         errorStart = s == .error ? Self.now : nil
         if s == .done { burstStart = Self.now }
+        if s == .working || s == .idle { takeoverAvailable = false }
         stateReset = (s == .error || s == .done) ? Self.now + 4 : nil
         if s != .waiting, let c = confirm {
             // Never drop a pending confirmation silently: the brain is blocked
@@ -192,6 +195,7 @@ public final class BuddyModel: ObservableObject {
         if !ink.isEmpty { ink.removeAll() }
         holdUntil = nil
         tracePath = nil
+        takeoverAvailable = false
     }
 
     /// While set and in the future, the companion stays where it landed

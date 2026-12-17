@@ -100,4 +100,26 @@ import Testing
         #expect(Keys.flags(for: ["cmd", "shift"]) == 0x0012_0000)
         #expect(Keys.codes["return"] == 36)
     }
+
+    @Test func shortcutVerb() {
+        #expect(CommandParser.parse(#"shortcut "Morning Setup""#)?.command == .shortcut(name: "Morning Setup", input: nil))
+        #expect(CommandParser.parse(#"shortcut "Summarize" "hello""#)?.command == .shortcut(name: "Summarize", input: "hello"))
+        #expect(CommandParser.parse(#"shortcut "../bad""#)?.command == nil)
+        #expect(Command.shortcut(name: "x", input: nil).isGuideSafe == false)
+        #expect(Command.shortcut(name: "x", input: nil).isMutating == true)
+    }
+
+    @Test func windowAndMediaVerbs() {
+        #expect(CommandParser.parse("window left")?.command == .window(action: "left"))
+        #expect(CommandParser.parse(#"window "maximize""#)?.command == .window(action: "maximize"))
+        #expect(CommandParser.parse("window bogus")?.command == nil)
+        #expect(Command.window(action: "left").isGuideSafe == false)
+        #expect(Command.window(action: "left").isMutating == true)
+
+        #expect(CommandParser.parse("media play_pause")?.command == .media(action: "play_pause"))
+        #expect(CommandParser.parse(#"media "volume_up""#)?.command == .media(action: "volume_up"))
+        #expect(CommandParser.parse("media bogus")?.command == nil)
+        #expect(Command.media(action: "mute").isGuideSafe == false)
+        #expect(Command.media(action: "mute").isMutating == true)
+    }
 }

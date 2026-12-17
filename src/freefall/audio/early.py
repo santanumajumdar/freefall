@@ -90,6 +90,7 @@ class EarlyTranscriber:
     after_margin_db: float = 6.0  # quiet is at most this far above the floor ...
     after_min_db: float = SILENCE_DBFS + 3.0  # ... or at most this loud
     noise_db: float = -60.0
+    on_transcript: Callable[[str], None] | None = None
     stats: EarlyStats = field(default_factory=EarlyStats)
     _heard: bool = False
     _silent: int = 0  # samples of quiet since the last voiced window
@@ -151,7 +152,17 @@ class EarlyTranscriber:
         self._snap_len = len(pcm)
         self._valid = True
         self.stats.started += 1
-        self._task = loop.create_task(self.stt.transcribe(pcm, self.rate))
+
+        async def _run() -> str:
+            text = await self.stt.transcribe(pcm, self.rate)
+            if self.on_transcript is not None and text and text.strip():
+                try:
+                    self.on_transcript(text)
+                except Exception:
+                    pass
+            return text
+
+        self._task = loop.create_task(_run())
 
     async def take(self) -> str | None:
         """The early transcript when it covers everything that was said, else None.

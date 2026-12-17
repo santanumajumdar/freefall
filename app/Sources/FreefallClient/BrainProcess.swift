@@ -27,6 +27,8 @@ public final class BrainProcess {
     /// listens (public #958). Behind a lock: start() runs on `queue` and can
     /// take seconds, while sessions read the token on the main thread.
     private let tokenLock = NSLock()
+    private let stateLock = NSLock()
+    private var generation: UInt64 = 0
     private var owner: (token: String, host: String, port: Int)?
     public var startTimeout: TimeInterval = 25
     /// Overrides for tests; the app uses the defaults.
@@ -67,7 +69,7 @@ public final class BrainProcess {
 
     public init() {}
 
-    public var running: Bool { process?.isRunning == true }
+    public var running: Bool { stateLock.withLock { process?.isRunning == true } }
 
     /// The owner token for a session to `brainURL`, only when that is the
     /// brain this object started and it still runs; never for a remote brain
@@ -125,26 +127,46 @@ public final class BrainProcess {
             DispatchQueue.main.async { done(.alreadyRunning) }  // remote brain: not ours to start
             return
         }
+        let gen = stateLock.withLock { generation }
         queue.async { [self] in
+            guard stateLock.withLock({ generation == gen }) else {
+                DispatchQueue.main.async { done(.failed("Stopped while starting the brain.")) }
+                return
+            }
             var current: [String: String]?
             if running {
                 let k = keys()
                 current = k
-                if spec != providerSpec || args != arguments || keysPrint != BrainLaunch.fingerprint(k) { stopNow() }
+                guard stateLock.withLock({ generation == gen }) else {
+                    DispatchQueue.main.async { done(.failed("Stopped while starting the brain.")) }
+                    return
+                }
+                let changed = stateLock.withLock {
+                    spec != providerSpec || args != arguments || keysPrint != BrainLaunch.fingerprint(k)
+                }
+                if changed { stopNow() }
             }
             if Self.listening(host: ep.host, port: ep.port) {
                 let mine = running
                 DispatchQueue.main.async { done(mine ? .started : .alreadyRunning) }
                 return
             }
+            let resolvedKeys = current ?? keys()
+            guard stateLock.withLock({ generation == gen }) else {
+                DispatchQueue.main.async { done(.failed("Stopped while starting the brain.")) }
+                return
+            }
             let outcome = start(host: ep.host, port: ep.port, providerSpec: providerSpec, arguments: arguments,
-                                keys: current ?? keys())
+                                keys: resolvedKeys, expectedGeneration: gen)
             DispatchQueue.main.async { done(outcome) }
         }
     }
 
     func start(host: String, port: Int, providerSpec: String, arguments: [String] = [],
-               keys: [String: String]) -> Outcome {
+               keys: [String: String], expectedGeneration: UInt64? = nil) -> Outcome {
+        if let expectedGeneration, stateLock.withLock({ generation != expectedGeneration }) {
+            return .failed("Stopped while starting the brain.")
+        }
         let cmd: BrainLaunch.Command
         do {
             cmd = try BrainLaunch.command(
@@ -154,7 +176,7 @@ public final class BrainProcess {
         } catch {
             return .failed(BrainLaunch.notInstalledMessage)
         }
-        lastCommand = cmd
+        stateLock.withLock { lastCommand = cmd }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: cmd.executable)
         p.arguments = cmd.arguments
@@ -174,14 +196,27 @@ public final class BrainProcess {
         } catch {
             return .failed("Could not start the brain (\(cmd.executable)): \(error.localizedDescription)")
         }
-        process = p
+        let cancelled: Bool = stateLock.withLock {
+            if let expectedGeneration, generation != expectedGeneration { return true }
+            process = p
+            spec = providerSpec
+            args = arguments
+            keysPrint = BrainLaunch.fingerprint(keys)
+            stdinPipe = pipe
+            return false
+        }
+        if cancelled {
+            if p.isRunning { p.terminate() }
+            try? pipe.fileHandleForWriting.close()
+            return .failed("Stopped while starting the brain.")
+        }
         setOwner((token, host, port))
-        spec = providerSpec
-        args = arguments
-        keysPrint = BrainLaunch.fingerprint(keys)
-        stdinPipe = pipe
         let deadline = Date().addingTimeInterval(startTimeout)
         while Date() < deadline {
+            if let expectedGeneration, stateLock.withLock({ generation != expectedGeneration }) {
+                stopNow()
+                return .failed("Stopped while starting the brain.")
+            }
             if Self.listening(host: host, port: port) { return .started }
             if !p.isRunning { break }
             Thread.sleep(forTimeInterval: 0.2)
@@ -194,8 +229,10 @@ public final class BrainProcess {
     /// The app went away without quitting cleanly (tests only): close the
     /// brain's stdin as a crash would, and forget the child.
     func simulateAppExit() {
-        try? stdinPipe?.fileHandleForWriting.close()
-        stdinPipe = nil
+        stateLock.withLock {
+            try? stdinPipe?.fileHandleForWriting.close()
+            stdinPipe = nil
+        }
     }
 
     func logTail(bytes: Int = 4000) -> String {
@@ -204,22 +241,31 @@ public final class BrainProcess {
     }
 
     func stopNow() {
-        guard let p = process else { return }
+        let p: Process? = stateLock.withLock {
+            let proc = process
+            process = nil
+            spec = nil
+            args = []
+            keysPrint = nil
+            try? stdinPipe?.fileHandleForWriting.close()
+            stdinPipe = nil
+            return proc
+        }
+        setOwner(nil)
+        guard let p else { return }
         if p.isRunning {
             p.terminate()
             let deadline = Date().addingTimeInterval(3)
             while p.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
             if p.isRunning { kill(p.processIdentifier, SIGKILL) }
         }
-        try? stdinPipe?.fileHandleForWriting.close()
-        stdinPipe = nil
-        process = nil
-        setOwner(nil)
-        spec = nil
-        args = []
-        keysPrint = nil
     }
 
     /// Stop the brain we started (no-op for a brain someone else runs).
-    public func stop() { queue.sync { stopNow() } }
+    /// Never blocks on `queue.sync`, so quitting or changing settings never
+    /// deadlocks behind a Keychain modal or startup wait on `queue`.
+    public func stop() {
+        stateLock.withLock { generation &+= 1 }
+        stopNow()
+    }
 }

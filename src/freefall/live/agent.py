@@ -34,22 +34,49 @@ from .resolve import Found, Resolver
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
+Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Do the requested action directly instead of talking about it. NEVER say "I am doing it" or "Done" unless a tool call returned ok=true. If a tool fails (ok=false), state the exact short reason instead of pretending it worked. Keep spoken replies to a few words and never read out coordinates. Never fill silence with greetings or phrases like "I am here", "I am ready", or "Let me know". If the user tells you to stop talking, stay silent and emit no spoken reply.
 
 Tools:
+- files(op, path, dest="", kind=""): fast, direct file/folder organizer for Desktop, Documents, Downloads, Pictures, Movies, and Music:
+    op="list", path="Downloads"
+    op="mkdir", path="Downloads/Images"
+    op="move", path="Downloads/FolderA", dest="Downloads/FolderB"   (moves a file or folder)
+    op="move", path="Downloads", dest="Downloads/Images", kind="images"  (moves matching loose files: images|documents|videos|audio|archives|all_files or .ext)
+    op="stage", path="Downloads", kind="images"  (copies the newest matching file to the macOS clipboard for easy pasting)
+  Always use `files` (instead of dragging in Finder) when creating folders or moving files/images/folders.
 - act(lines): run Freefall command lines in order, one per item:
-    click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
-  @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+    open "App or https://..."    click @"target"    double @"target"    move @"target"    scroll @"target" 0 400
+    type "text"                  press enter        press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300    shortcut "Name"
+    window left|right|max|center|next_display       media play_pause|mute|vol_up|vol_down|next|prev
+  @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) or @last (the last highlighted place from find/draw) also works. Never write pixel coordinates.
+  To scroll a web page (like YouTube), prefer `browser(op="scroll", target="down")` first if Chrome Bridge is connected, or `act(lines=['scroll @"video feed" 0 400'])` / `act(lines=['press pagedown'])`.
+  To open Downloads/Desktop/Documents/Pictures or an app/site, use `act(lines=['open "Downloads"'])` or `act(lines=['open "https://..."'])`.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
+- browser(op, target="", text=""): control Chrome directly without moving the mouse (when Chrome Bridge is connected):
+    op="tabs" (list tabs), op="tab", target="title or url", op="scroll", target="down|up|top|bottom",
+    op="click", target="button or link text", op="fill", target="field", text="value", op="read",
+    op="open", target="https://...", op="new_tab", target="https://...", op="back"|"forward"|"reload",
+    op="media", target="play_pause|mute|skip_ad|next|seek_forward|seek_back".
+- workspace(op, text="", title="", query="", hours=24): local Mac workspace helpers:
+    op="clipboard_read" (peek clipboard), op="clipboard_set" (copy text), op="calendar" (upcoming Calendar events),
+    op="note" (create Apple Note), op="recall" (what was on screen in the last 60 minutes), op="summary" (combined view).
+- watch(op, condition="", target="", action="", interval_s=300, rule_id=""): monitor screen conditions or background triggers:
+    op="start_screen" (notify when condition is visible), op="status", op="clear",
+    op="add_folder" (trigger action on new files in Desktop/Downloads/Documents), op="add_interval", op="toggle_trigger", op="remove_trigger".
+- profile(op, key="", value="", fields=[]): manage safe non-password profile info (name, email, phone, address) and auto-fill Chrome forms (`op="fill_form"`). Never store passwords, PINs, OTPs, CVVs, or SSNs.
+- mcp(op, server="", tool="", args={{}}): discover and invoke user-configured local MCP stdio tools from mcp.json (`op="servers"|"tools"|"call"`).
+- headless(op, url="", target="", text=""): run isolated background headless Chrome CDP (`op="open"|"read"|"click"|"fill"|"eval"|"close"`) without moving the mouse or stealing window focus.
+- sandbox(op, code="", folder="", dest_file="", query=""): deterministic local data & file tools (`run_python`, `merge_csv`, `images_to_pdf`, `summarize_folder`, `search_files`).
+- automate(op, ...): long-horizon task plans (`plan_create` / `plan_step` / `plan_list`), mail/draft copilot (`mail_inbox` / `draft_add` / `draft_list` / `draft_approve`), parameterized macros (`macro_save` / `macro_run` / `macro_list`), parallel workers (`swarm_run` / `swarm_status`), event triggers (`add_clipboard_trigger` / `add_app_trigger`), and autonomy tiers (`autonomy_get` / `autonomy_set`).
+- undo(op="undo", steps=1): revert recent file moves, empty folder creations, or clipboard changes (`op="undo"|"history"`).
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
 - draw(lines): draw on the user's screen to show where, never acting, one line per item:
     circle @"target" 30    step 1 @"target" "Type here"    label @"target" "This one"    arrow 40 40 @"target"
     answer "a written answer with details"    clear
-  @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them.
-- task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
+  @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them. If the user says "do it" / "click it" right after a drawing, call `task(op="takeover")`.
+- task(op, text): op "delegate" hands long multi-app UI jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job, "takeover" clicks the target last shown with draw/find.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
@@ -98,12 +125,201 @@ TOOLS = [
         },
     ),
     ToolSpec(
-        "task",
-        "Task list and delegation. op: delegate (planner runs a long job in the background), add, status, stop.",
+        "browser",
+        "Control Chrome tabs, scrolling, links, inputs, page text, and YouTube/video media without moving the mouse (requires Chrome Bridge extension).",
         {
             "type": "object",
             "properties": {
-                "op": {"type": "string", "enum": ["delegate", "add", "status", "stop"]},
+                "op": {
+                    "type": "string",
+                    "enum": ["tabs", "tab", "scroll", "click", "fill", "read", "open", "new_tab", "close", "back", "forward", "reload", "media"],
+                },
+                "target": {"type": "string", "description": "Target element, tab query, URL, scroll direction, or media action."},
+                "text": {"type": "string", "description": "Text to type when op='fill'."},
+            },
+            "required": ["op"],
+        },
+    ),
+    ToolSpec(
+        "files",
+        "List folders, create subfolders, move files/images/folders, or stage the latest file onto the clipboard inside Desktop, Documents, Downloads, Pictures, Movies, or Music.",
+        {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["list", "mkdir", "move", "stage"]},
+                "path": {"type": "string", "description": "Folder or source path, e.g. 'Downloads' or 'Downloads/Test'"},
+                "dest": {"type": "string", "description": "Destination folder or path for move"},
+                "kind": {
+                    "type": "string",
+                    "description": "Optional filter: images, documents, videos, audio, archives, all_files, or an extension like .png",
+                },
+            },
+            "required": ["op", "path"],
+        },
+    ),
+    ToolSpec(
+        "workspace",
+        "Read/copy clipboard, inspect upcoming Calendar events, create Apple Notes, or recall what window/URL was open recently.",
+        {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["clipboard_read", "clipboard_set", "calendar", "note", "recall", "summary"],
+                },
+                "text": {"type": "string", "description": "Text to copy or note body."},
+                "title": {"type": "string", "description": "Note title when op='note'."},
+                "query": {"type": "string", "description": "Optional filter keyword for op='recall'."},
+                "hours": {"type": "integer", "description": "Lookahead hours for op='calendar' (default 24)."},
+            },
+            "required": ["op"],
+        },
+    ),
+    ToolSpec(
+        "watch",
+        "Watch the active screen for a visual condition or manage background folder/interval triggers.",
+        {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["start_screen", "status", "clear", "add_folder", "add_interval", "toggle_trigger", "remove_trigger"],
+                },
+                "condition": {"type": "string", "description": "Visual condition to wait for when op='start_screen'."},
+                "target": {"type": "string", "description": "Folder path (e.g. Downloads) for add_folder."},
+                "action": {"type": "string", "description": "Action text when trigger fires."},
+                "interval_s": {"type": "integer", "description": "Interval seconds (>=30) for add_interval."},
+                "rule_id": {"type": "string", "description": "Rule/watch id for toggle/remove."},
+                "enabled": {"type": "boolean", "description": "Enabled flag for toggle_trigger."},
+            },
+            "required": ["op"],
+        },
+    ),
+    ToolSpec(
+        "profile",
+        "Read/save benign contact or shipping profile fields (no passwords/OTP/CVV/SSN) and auto-fill web forms via Chrome Bridge.",
+        {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["get", "set", "delete", "fill_form"]},
+                "key": {"type": "string"},
+                "value": {"type": "string"},
+                "fields": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["op"],
+        },
+    ),
+    ToolSpec(
+        "mcp",
+        "Inspect or call user-configured local MCP tools from mcp.json.",
+        {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["servers", "tools", "call"]},
+                "server": {"type": "string"},
+                "tool": {"type": "string"},
+                "args": {"type": "object"},
+            },
+            "required": ["op"],
+        },
+    ),
+    ToolSpec(
+        "headless",
+        "Invisible background headless Chrome CDP worker (never moves mouse or steals window focus).",
+        {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["open", "read", "click", "fill", "eval", "close"]},
+                "url": {"type": "string"},
+                "target": {"type": "string"},
+                "text": {"type": "string"},
+            },
+            "required": ["op"],
+        },
+    ),
+    ToolSpec(
+        "sandbox",
+        "Run deterministic local Python snippets, merge CSVs, combine images to PDF, summarize folders, or Spotlight/semantic file search.",
+        {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["run_python", "merge_csv", "images_to_pdf", "summarize_folder", "search_files"]},
+                "code": {"type": "string"},
+                "folder": {"type": "string"},
+                "dest_file": {"type": "string"},
+                "query": {"type": "string"},
+            },
+            "required": ["op"],
+        },
+    ),
+    ToolSpec(
+        "automate",
+        "Long-horizon DAG plans, draft-first mail/inbox copilot, semantic macros, parallel background swarm workers, clipboard/app triggers, and autonomy policy.",
+        {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": [
+                        "plan_create",
+                        "plan_step",
+                        "plan_list",
+                        "mail_inbox",
+                        "draft_add",
+                        "draft_list",
+                        "draft_approve",
+                        "macro_save",
+                        "macro_run",
+                        "macro_list",
+                        "macro_record_start",
+                        "macro_record_stop",
+                        "swarm_run",
+                        "swarm_status",
+                        "add_clipboard_trigger",
+                        "add_app_trigger",
+                        "autonomy_get",
+                        "autonomy_set",
+                    ],
+                },
+                "id": {"type": "string"},
+                "goal": {"type": "string"},
+                "steps": {"type": "array", "items": {"type": "object"}},
+                "status": {"type": "string"},
+                "result": {"type": "string"},
+                "to": {"type": "string"},
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
+                "channel": {"type": "string"},
+                "name": {"type": "string"},
+                "lines": {"type": "array", "items": {"type": "string"}},
+                "params": {"type": "object"},
+                "target": {"type": "string"},
+                "action": {"type": "string"},
+                "category": {"type": "string"},
+                "tier": {"type": "string"},
+            },
+            "required": ["op"],
+        },
+    ),
+    ToolSpec(
+        "undo",
+        "Inspect undoable actions or revert the last N file/folder/clipboard operations.",
+        {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["undo", "history"]},
+                "steps": {"type": "integer"},
+            },
+            "required": ["op"],
+        },
+    ),
+    ToolSpec(
+        "task",
+        "Task list, delegation, and guide takeover. op: delegate, add, status, stop, takeover.",
+        {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["delegate", "add", "status", "stop", "takeover"]},
                 "text": {"type": "string"},
             },
             "required": ["op"],
@@ -291,6 +507,8 @@ class LiveAgent:
         self.last_act_t: float | None = None
         self.agent_text = ""
         self.user_text = ""
+        self._mute_audio_until = 0.0
+        self.last_guide: Found | None = None
         self.closed = False
 
     # ---------------------------------------------------------------- lifecycle
@@ -450,11 +668,17 @@ class LiveAgent:
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
+            low = re.sub(r"[^a-z\s]", "", self.user_text.lower()).strip()
+            if any(p in low for p in ("stop talking", "be quiet", "shut up", "stop speaking")):
+                self._mute_audio_until = s.clock.now() + 2.5
+                await s.emit("live.activity", who="agent", active=False, interrupted=True)
+            elif ev.final:
+                self._mute_audio_until = 0.0
         elif ev.kind == "transcript_out":
             self.agent_text += ev.text
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
-            if self.speak:
+            if self.speak and s.clock.now() >= self._mute_audio_until:
                 await s.emit_media(3, ev.audio)
         elif ev.kind == "activity":
             self.metrics.speech_events.append((s.clock.now(), ev.active))
@@ -486,6 +710,16 @@ class LiveAgent:
             "find": self.tool_find,
             "check": self.tool_check,
             "say": self.tool_say,
+            "browser": self.tool_browser,
+            "files": self.tool_files,
+            "workspace": self.tool_workspace,
+            "watch": self.tool_watch,
+            "profile": self.tool_profile,
+            "mcp": self.tool_mcp,
+            "headless": self.tool_headless,
+            "sandbox": self.tool_sandbox,
+            "automate": self.tool_automate,
+            "undo": self.tool_undo,
             "task": self.tool_task,
             "draw": self.tool_draw,
         }.get(ev.name)
@@ -531,6 +765,7 @@ class LiveAgent:
         f = await self.resolver.find(target, wait_s=0.6)
         if f is None:
             return {"ok": True, "found": False, "target": target}
+        self.last_guide = f
         await self.s.emit(
             "ink.draw",
             shape="circle",
@@ -545,6 +780,8 @@ class LiveAgent:
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
+        if "@last" in resolved and self.last_guide is not None:
+            resolved = resolved.replace("@last", f"{self.last_guide.x} {self.last_guide.y}")
         if verb in REF_VERBS and REF.search(resolved):
             parts: list[str] = []
             pos = 0
@@ -587,6 +824,17 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
+    def _maybe_record_macro(self, line: str) -> None:
+        rec = getattr(self.s, "recording_macro", None)
+        if rec is None or not line.strip():
+            return
+        low = line.lower()
+        if any(tok in low for tok in ("password", "passcode", "otp", "cvv", "ssn", "secret")):
+            return
+        _name, buf = rec
+        if len(buf) < 20:
+            buf.append(line.strip())
+
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
@@ -625,6 +873,7 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
+                    self._maybe_record_macro(line.strip())
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
@@ -645,6 +894,7 @@ class LiveAgent:
                     return {"ok": False, "error": f"could not find {desc or m.group(3)!r} on screen"}
                 if desc:
                     self._ref(f)
+                self.last_guide = f
                 line = line[: m.start()] + f"{f.x} {f.y}" + line[m.end() :]
             p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
             if not isinstance(p, Command) or p.verb not in draw.ALL_DRAW_VERBS:
@@ -681,8 +931,507 @@ class LiveAgent:
         await self.s.emit("say", text=text[:300])
         return {"ok": True}
 
+    async def tool_browser(self, op: str = "tabs", target: str = "", text: str = "") -> dict:
+        from ..commands import quote
+
+        op_clean = (op or "").strip().lower()
+        t = (target or "").strip()
+        if op_clean in {"tabs", "read", "back", "forward", "reload"}:
+            lines = [f"browser {op_clean}"]
+        elif op_clean == "close":
+            lines = [f"browser close {quote(t)}" if t else "browser close"]
+        elif op_clean in {"tab", "scroll", "click", "open", "new_tab", "media"}:
+            if not t:
+                return {"ok": False, "error": f"browser {op_clean} needs target"}
+            lines = [f"browser {op_clean} {quote(t)}"]
+        elif op_clean == "fill":
+            if not t:
+                return {"ok": False, "error": "browser fill needs target and text"}
+            lines = [f"browser fill {quote(t)} {quote(text or '')}"]
+        else:
+            return {"ok": False, "error": f"unknown browser op {op_clean!r}"}
+        out = await self.s.live_act(lines)
+        status = out[-1] if out else "no result"
+        if not act_failed(status):
+            for ln in lines:
+                self._maybe_record_macro(ln)
+        return {"ok": not act_failed(status), "result": status}
+
+    async def tool_files(self, op: str = "list", path: str = "", dest: str = "", kind: str = "") -> dict:
+        from ..files import FileOpError, list_folder, make_folder, move_items, stage_latest_file
+
+        s = self.s
+        op_clean = (op or "").strip().lower()
+        if s.mode == "guide" and op_clean != "list":
+            return {"ok": False, "error": "Guide mode never changes files"}
+        dry = s.mode == "dry-run"
+        try:
+            if op_clean == "list":
+                out = list_folder(path)
+                return {"ok": True, **out}
+            with s.live_turn() as held:
+                if not held:
+                    return {"ok": False, "error": "busy: another action is running (task stop to cancel it)"}
+                if op_clean == "mkdir":
+                    from pathlib import Path as _Path
+
+                    from ..files import resolve_user_path as _resolve_up
+
+                    target_dir = _resolve_up(path, allow_root_exact=True)
+                    existed = target_dir.exists()
+                    out = make_folder(path, dry_run=dry)
+                    if not dry and not existed and target_dir.exists():
+                        if (u := getattr(s, "undo", None)) is not None:
+                            u.record_mkdir(target_dir)
+                    self._maybe_record_macro(f'files mkdir "{path}"')
+                    return {"ok": True, **out}
+                if op_clean == "move":
+                    from pathlib import Path as _Path
+
+                    from ..files import resolve_user_path as _resolve_up
+
+                    src_resolved = _resolve_up(path, allow_root_exact=bool(kind))
+                    out = move_items(path, dest, kind=kind, dry_run=dry)
+                    if not dry and not kind and out.get("moved_count") == 1 and out.get("dest"):
+                        if (u := getattr(s, "undo", None)) is not None:
+                            u.record_move(src_resolved, _Path(out["dest"]))
+                    kind_sfx = f' "{kind}"' if kind else ""
+                    self._maybe_record_macro(f'files move "{path}" "{dest}"{kind_sfx}')
+                    return {"ok": True, **out}
+                if op_clean == "stage":
+                    out = stage_latest_file(path, kind=kind, dry_run=dry)
+                    return {"ok": True, **out}
+            return {"ok": False, "error": "unknown files op (expected list, mkdir, move, stage)"}
+        except FileOpError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def tool_workspace(
+        self,
+        op: str = "summary",
+        text: str = "",
+        title: str = "",
+        query: str = "",
+        hours: int = 24,
+    ) -> dict:
+        from ..workspace_tools import (
+            calendar_upcoming,
+            clipboard_read,
+            clipboard_set,
+            note_create,
+            workspace_summary,
+        )
+
+        s = self.s
+        op_clean = (op or "").strip().lower()
+        dry = s.mode == "dry-run"
+        if op_clean == "clipboard_read":
+            res = clipboard_read()
+            return {"ok": res.ok, "summary": res.summary, **res.data}
+        if op_clean == "clipboard_set":
+            if s.mode == "guide":
+                return {"ok": False, "error": "Guide mode never edits the clipboard"}
+            prev = clipboard_read(max_chars=4000)
+            res = clipboard_set(text, dry_run=dry)
+            if res.ok and not dry and prev.ok:
+                if (u := getattr(s, "undo", None)) is not None:
+                    u.record_clipboard(str(prev.data.get("text", "")))
+            return {"ok": res.ok, "summary": res.summary, **res.data}
+        if op_clean == "calendar":
+            res = calendar_upcoming(hours=hours)
+            return {"ok": res.ok, "summary": res.summary, **res.data}
+        if op_clean == "note":
+            if s.mode == "guide":
+                return {"ok": False, "error": "Guide mode never creates notes"}
+            res = note_create(title=title, body=text, dry_run=dry)
+            return {"ok": res.ok, "summary": res.summary, **res.data}
+        if op_clean == "recall":
+            items = s.recall.format_lines(limit=8, query=query)
+            return {"ok": True, "entries": items, "count": len(items)}
+        if op_clean == "summary":
+            app_name = s.state.get("frontmost_app") if isinstance(s.state.get("frontmost_app"), str) else ""
+            win_title = s.state.get("window_title") if isinstance(s.state.get("window_title"), str) else ""
+            res = workspace_summary(
+                app_name=app_name,
+                window_title=win_title,
+                recent_recall=s.recall.format_lines(limit=5),
+            )
+            return {"ok": res.ok, "summary": res.summary, **res.data}
+        return {"ok": False, "error": f"unknown workspace op {op_clean!r}"}
+
+    async def tool_watch(
+        self,
+        op: str = "status",
+        condition: str = "",
+        target: str = "",
+        action: str = "",
+        interval_s: int = 300,
+        rule_id: str = "",
+        enabled: bool = True,
+    ) -> dict:
+        from ..tasks.triggers import TriggerError
+
+        s = self.s
+        op_clean = (op or "").strip().lower()
+        monitor = s.ensure_watch()
+        store = s.trigger_store()
+        if op_clean == "start_screen":
+            try:
+                job = monitor.add(condition)
+                return {"ok": True, "watch_id": job.id, "condition": job.condition}
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if op_clean == "clear":
+            cleared = monitor.clear()
+            return {"ok": True, "cleared": cleared}
+        if op_clean == "status":
+            return {
+                "ok": True,
+                "watches": monitor.list_jobs(),
+                "triggers": [r.to_dict() for r in store.load()],
+            }
+        if s.mode == "guide":
+            return {"ok": False, "error": "Guide mode never modifies persistent triggers"}
+        if op_clean == "add_folder":
+            try:
+                r = store.add_folder(target, action)
+                return {"ok": True, "trigger": r.to_dict()}
+            except TriggerError as exc:
+                return {"ok": False, "error": str(exc)}
+        if op_clean == "add_interval":
+            try:
+                r = store.add_interval(float(interval_s), action)
+                return {"ok": True, "trigger": r.to_dict()}
+            except TriggerError as exc:
+                return {"ok": False, "error": str(exc)}
+        if op_clean == "toggle_trigger":
+            r = store.toggle(rule_id, bool(enabled))
+            if r is None:
+                return {"ok": False, "error": f"unknown trigger id {rule_id!r}"}
+            return {"ok": True, "trigger": r.to_dict()}
+        if op_clean == "remove_trigger":
+            ok = store.remove(rule_id)
+            return {"ok": ok, **({"error": f"unknown trigger id {rule_id!r}"} if not ok else {})}
+        return {"ok": False, "error": f"unknown watch op {op_clean!r}"}
+
+    async def tool_profile(
+        self,
+        op: str = "get",
+        key: str = "",
+        value: str = "",
+        fields: list[str] | None = None,
+    ) -> dict:
+        from ..profile import ProfileError, ProfileStore, default_profile_path
+
+        s = self.s
+        store = ProfileStore(default_profile_path(getattr(s.cfg, "data_dir", "") or None))
+        op_clean = (op or "").strip().lower()
+        try:
+            if op_clean == "get":
+                return {"ok": True, "profile": store.load()}
+            if op_clean == "set":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never edits profile"}
+                if s.mode == "dry-run":
+                    return {"ok": True, "dry_run": True, "would_set": key}
+                updated = store.set_field(key, value)
+                return {"ok": True, "keys": sorted(updated)}
+            if op_clean == "delete":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never edits profile"}
+                removed = store.delete_field(key)
+                return {"ok": removed, **({"error": f"unknown profile key {key!r}"} if not removed else {})}
+            if op_clean == "fill_form":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never fills forms"}
+                pairs = store.build_fill_pairs(fields)
+                if not pairs:
+                    return {"ok": False, "error": "no matching saved profile fields to fill"}
+                out = await s.live_act([f"browser fill_batch {json.dumps(pairs)}"])
+                status = out[-1] if out else "no result"
+                return {"ok": not act_failed(status), "filled_count": len(pairs), "result": status}
+            return {"ok": False, "error": f"unknown profile op {op_clean!r}"}
+        except ProfileError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def tool_mcp(
+        self,
+        op: str = "servers",
+        server: str = "",
+        tool: str = "",
+        args: dict[str, Any] | None = None,
+    ) -> dict:
+        from ..mcp_client import (
+            MCPError,
+            call_server_tool,
+            default_mcp_path,
+            list_server_tools,
+            load_mcp_servers,
+            tool_needs_confirmation,
+        )
+
+        s = self.s
+        mcp_path = default_mcp_path(getattr(s.cfg, "data_dir", "") or None)
+        op_clean = (op or "").strip().lower()
+        try:
+            servers = load_mcp_servers(mcp_path)
+            if op_clean == "servers":
+                return {
+                    "ok": True,
+                    "servers": [
+                        {"name": k, "readonly": v.readonly}
+                        for k, v in sorted(servers.items())
+                    ],
+                }
+            if op_clean == "tools":
+                tools = await list_server_tools(server, mcp_path=mcp_path)
+                return {"ok": True, "server": server, "tools": tools}
+            if op_clean == "call":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never invokes external MCP actions"}
+                cfg_srv = servers.get(server)
+                if cfg_srv is None:
+                    return {"ok": False, "error": f"unknown MCP server {server!r}"}
+                if s.mode == "dry-run":
+                    return {"ok": True, "dry_run": True, "server": server, "tool": tool}
+                if tool_needs_confirmation(cfg_srv, tool):
+                    ok = await s.confirm_action(f"Run MCP tool {server}.{tool}")
+                    if not ok:
+                        return {"ok": False, "error": "denied by user"}
+                res = await call_server_tool(server, tool, args or {}, mcp_path=mcp_path)
+                return {"ok": True, "result": res}
+            return {"ok": False, "error": f"unknown mcp op {op_clean!r}"}
+        except MCPError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def tool_headless(self, op: str = "read", url: str = "", target: str = "", text: str = "") -> dict:
+        from ..headless_browser import HeadlessBrowserError
+
+        s = self.s
+        op_clean = (op or "").strip().lower()
+        browser = s.ensure_headless()
+        if s.mode == "guide" and op_clean in {"click", "fill", "eval"}:
+            return {"ok": False, "error": "Guide mode never mutates headless pages"}
+        if s.mode == "dry-run" and op_clean in {"open", "click", "fill", "eval"}:
+            return {"ok": True, "dry_run": True, "op": op_clean, "url": url, "target": target}
+        try:
+            if op_clean == "open":
+                return {"ok": True, **(await browser.open_url(url))}
+            if op_clean == "read":
+                return {"ok": True, **(await browser.read_page())}
+            if op_clean == "click":
+                return await browser.click(target)
+            if op_clean == "fill":
+                return await browser.fill(target, text)
+            if op_clean == "eval":
+                if not target.strip():
+                    return {"ok": False, "error": "eval needs target expression"}
+                ok = await s.confirm_action("Evaluate JavaScript in headless browser")
+                if not ok:
+                    return {"ok": False, "error": "denied by user"}
+                val = await browser.eval_js(target)
+                return {"ok": True, "value": val}
+            if op_clean == "close":
+                await browser.close()
+                return {"ok": True}
+            return {"ok": False, "error": f"unknown headless op {op_clean!r}"}
+        except HeadlessBrowserError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def tool_sandbox(
+        self,
+        op: str = "summarize_folder",
+        code: str = "",
+        folder: str = "Downloads",
+        dest_file: str = "",
+        query: str = "",
+    ) -> dict:
+        from ..sandbox_exec import (
+            SandboxError,
+            default_sandbox_dir,
+            images_to_pdf,
+            merge_csv_files,
+            run_sandbox_python,
+            summarize_user_folder,
+        )
+        from ..semantic_index import search_local_files
+
+        s = self.s
+        op_clean = (op or "").strip().lower()
+        dry = s.mode == "dry-run"
+        try:
+            if op_clean == "summarize_folder":
+                return summarize_user_folder(folder or "Downloads")
+            if op_clean == "search_files":
+                return search_local_files(query, folder=folder)
+            if s.mode == "guide":
+                return {"ok": False, "error": "Guide mode never runs sandbox scripts or builds files"}
+            if op_clean == "run_python":
+                wdir = default_sandbox_dir(getattr(s.cfg, "data_dir", "") or None)
+                return run_sandbox_python(code, work_dir=wdir, dry_run=dry)
+            if op_clean == "merge_csv":
+                out_dest = dest_file or f"{folder or 'Downloads'}/merged.csv"
+                return merge_csv_files(folder or "Downloads", out_dest, dry_run=dry)
+            if op_clean == "images_to_pdf":
+                out_dest = dest_file or f"{folder or 'Desktop'}/combined_images.pdf"
+                return images_to_pdf(folder or "Desktop", out_dest, dry_run=dry)
+            return {"ok": False, "error": f"unknown sandbox op {op_clean!r}"}
+        except SandboxError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def tool_automate(
+        self,
+        op: str = "plan_list",
+        id: str = "",
+        goal: str = "",
+        steps: list[dict] | None = None,
+        status: str = "",
+        result: str = "",
+        to: str = "",
+        subject: str = "",
+        body: str = "",
+        channel: str = "mail",
+        name: str = "",
+        lines: list[str] | None = None,
+        params: dict[str, Any] | None = None,
+        target: str = "",
+        action: str = "",
+        category: str = "",
+        tier: str = "",
+    ) -> dict:
+        from ..copilot_inbox import CopilotError, read_mail_inbox
+        from ..safety.autonomy import AutonomyPolicyError
+        from ..tasks.dag import DAGError
+        from ..tasks.macros import MacroError
+        from ..tasks.triggers import TriggerError
+
+        s = self.s
+        op_clean = (op or "").strip().lower()
+        dry = s.mode == "dry-run"
+        try:
+            if op_clean == "plan_list":
+                return {"ok": True, "plans": s.dag_store().list_plans()}
+            if op_clean == "plan_create":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never creates persistent plans"}
+                pl = s.dag_store().create(goal, steps or [])
+                return {"ok": True, "plan": pl.to_dict()}
+            if op_clean == "plan_step":
+                store = s.dag_store()
+                pl = store.load(id)
+                node = pl.mark(target, status or "done", result=result)
+                store.save(pl)
+                return {"ok": True, "node": node.to_dict(), "ready": [n.id for n in pl.ready_nodes()], "plan_status": pl.status}
+            if op_clean == "mail_inbox":
+                return read_mail_inbox()
+            if op_clean == "draft_list":
+                return {"ok": True, "drafts": [d.to_dict() for d in s.draft_store().load()]}
+            if op_clean == "draft_add":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never queues drafts"}
+                d = s.draft_store().add(to=to, subject=subject, body=body, channel=channel or "mail")
+                return {"ok": True, "draft": d.to_dict()}
+            if op_clean == "draft_approve":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never opens drafts"}
+                if not dry:
+                    ok = await s.confirm_action(f"Open draft to {to or 'recipient'}")
+                    if not ok:
+                        return {"ok": False, "error": "denied by user"}
+                return s.draft_store().open_approved(id, dry_run=dry)
+            if op_clean == "macro_list":
+                return {"ok": True, "macros": [m.to_dict() for m in s.macro_store().load()]}
+            if op_clean == "macro_save":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never saves macros"}
+                m = s.macro_store().upsert(name, lines or [], description=goal)
+                return {"ok": True, "macro": m.to_dict()}
+            if op_clean == "macro_record_start":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never records mutating macros"}
+                clean_name = " ".join((name or goal or "Recorded Macro").strip().split())
+                s.recording_macro = (clean_name[:80], [])
+                return {"ok": True, "recording": clean_name[:80]}
+            if op_clean == "macro_record_stop":
+                rec = getattr(s, "recording_macro", None)
+                s.recording_macro = None
+                if rec is None:
+                    return {"ok": False, "error": "no active macro recording"}
+                rec_name, rec_steps = rec
+                if not rec_steps:
+                    return {"ok": False, "error": "no steps were recorded"}
+                m = s.macro_store().upsert(rec_name, rec_steps, description=goal)
+                return {"ok": True, "macro": m.to_dict()}
+            if op_clean == "macro_run":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode cannot run macros"}
+                m = s.macro_store().get(name)
+                rendered = m.render({str(k): str(v) for k, v in (params or {}).items()})
+                out = await s.live_act(rendered)
+                last = out[-1] if out else "no result"
+                return {"ok": not act_failed(last), "steps": rendered, "results": out}
+            if op_clean == "swarm_status":
+                return {"ok": True, "workers": s.swarm.status_list()}
+            if op_clean == "swarm_run":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode cannot run background workers"}
+                task_text = goal or action
+
+                async def _job() -> str:
+                    if target.startswith("http"):
+                        page = await s.ensure_headless().open_url(target)
+                        return str(page.get("text", "")[:400])
+                    res = await s.live_act([task_text])
+                    return str(res[-1] if res else "done")
+
+                async def _done_cb(job) -> None:
+                    with suppress(Exception):
+                        await self.backend.send_text(f"[Swarm worker {job.id} {job.status}] {job.goal}: {job.result}"[:450])
+
+                job = s.swarm.submit(task_text, _job, on_done=_done_cb)
+                return {"ok": True, "worker": job.to_dict()}
+            if op_clean == "add_clipboard_trigger":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never adds triggers"}
+                r = s.trigger_store().add_clipboard(target, action)
+                return {"ok": True, "trigger": r.to_dict()}
+            if op_clean == "add_app_trigger":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode never adds triggers"}
+                r = s.trigger_store().add_app_trigger(target, action)
+                return {"ok": True, "trigger": r.to_dict()}
+            if op_clean == "autonomy_get":
+                return {"ok": True, "policy": s.autonomy_store().load()}
+            if op_clean == "autonomy_set":
+                if s.mode == "guide":
+                    return {"ok": False, "error": "Guide mode cannot change autonomy policy"}
+                pol = s.autonomy_store().set_tier(category, tier)
+                return {"ok": True, "policy": pol}
+            return {"ok": False, "error": f"unknown automate op {op_clean!r}"}
+        except (DAGError, CopilotError, MacroError, TriggerError, AutonomyPolicyError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def tool_undo(self, op: str = "undo", steps: int = 1) -> dict:
+        s = self.s
+        op_clean = (op or "").strip().lower()
+        if op_clean == "history":
+            return {"ok": True, "history": s.undo.history()}
+        if op_clean == "undo":
+            if s.mode == "guide":
+                return {"ok": False, "error": "Guide mode cannot undo actions"}
+            return s.undo.undo(steps=steps, dry_run=(s.mode == "dry-run"))
+        return {"ok": False, "error": f"unknown undo op {op_clean!r}"}
+
     async def tool_task(self, op: str = "status", text: str = "") -> dict:
         s = self.s
+        if op == "takeover":
+            if self.last_guide is None:
+                return {"ok": False, "error": "no highlighted target yet; find or draw on a target first"}
+            if s.mode == "guide":
+                return {"ok": False, "error": "switch mode from Guide to Background or Drive, then say 'do it'"}
+            f = self.last_guide
+            out = await self.s.live_act([f"click {f.x} {f.y}"])
+            status = out[-1] if out else "no result"
+            return {"ok": not act_failed(status), "target": f.label, "result": status}
         if op == "delegate":
             if not text.strip():
                 return {"ok": False, "error": "delegate needs text"}
@@ -715,6 +1464,9 @@ class LiveAgent:
             await asyncio.gather(job, return_exceptions=True)
         d = self.s.describe(self.s.tasks.get(task_id))
         note = (d.get("notes") or [""])[-1]
+        if d.get("state") == "stopped" and note:
+            with suppress(Exception):
+                await self.s.emit("say", text=note[:300])
         await self.backend.send_text(f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500])
 
     # ----------------------------------------------------------------- report

@@ -33,6 +33,7 @@ import re
 from dataclasses import dataclass
 
 from .act.keys import parse_combo
+from .aliases import resolve_alias
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, quote
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
@@ -184,6 +185,45 @@ def _quoted(s: str) -> str | None:
     return None
 
 
+_CHROME_SCROLL = re.compile(
+    r"^(?:scroll\s+(down|up)(?:\s+(?:on|in))?\s+(?:chrome|browser)|browser\s+scroll\s+(down|up|top|bottom))$", re.I
+)
+_MEDIA_INSTANT = {
+    r"^(?:skip\s+(?:the\s+)?ad|skip\s+youtube\s+ad)$": "skip_ad",
+    r"^(?:pause|play)\s+(?:youtube|the\s+video)$": "play_pause",
+    r"^mute\s+(?:youtube|chrome|tab|the\s+video)$": "mute",
+    r"^(?:next\s+(?:youtube\s+)?video)$": "next",
+}
+
+
+_WINDOW_INSTANT = {
+    r"^(?:snap|tile)\s+(?:the\s+)?window\s+left|snap\s+left|tile\s+left$": 'window "left"',
+    r"^(?:snap|tile)\s+(?:the\s+)?window\s+right|snap\s+right|tile\s+right$": 'window "right"',
+    r"^(?:maximize|full\s*size)\s+(?:the\s+)?window$": 'window "maximize"',
+    r"^center\s+(?:the\s+)?window$": 'window "center"',
+    r"^minimize\s+(?:the\s+)?window$": 'window "minimize"',
+    r"^(?:volume\s+up|turn\s+(?:up\s+)?(?:the\s+)?volume(?:\s+up)?|louder)$": 'media "volume_up"',
+    r"^(?:volume\s+down|turn\s+(?:down\s+)?(?:the\s+)?volume(?:\s+down)?|quieter)$": 'media "volume_down"',
+    r"^(?:mute\s+(?:audio|sound|volume)|unmute\s+(?:audio|sound|volume))$": 'media "mute"',
+    r"^(?:play\s+or\s+pause|play\s+pause|pause\s+music|resume\s+music)$": 'media "play_pause"',
+    r"^(?:next\s+track|next\s+song|skip\s+song)$": 'media "next"',
+}
+
+
+def _browser_instant(s: str) -> str | None:
+    m = _CHROME_SCROLL.match(s)
+    if m:
+        d = (m.group(1) or m.group(2) or "down").lower()
+        return f'browser scroll "{d}"'
+    for rx, action in _MEDIA_INSTANT.items():
+        if re.match(rx, s, re.I):
+            return f'browser media "{action}"'
+    for rx, line in _WINDOW_INSTANT.items():
+        if re.match(rx, s, re.I):
+            return line
+    return None
+
+
 def match(
     text: str,
     *,
@@ -191,6 +231,7 @@ def match(
     now: float | None = None,
     platform: str | None = None,
     app: str | None = None,
+    aliases: dict[str, str] | None = None,
 ) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
@@ -235,6 +276,8 @@ def match(
     s = request.replace("’", "'").rstrip(" .!").strip()
     if not s:
         return None
+    if b_line := _browser_instant(s):
+        return Intent("line", text=b_line)
     low = s.lower()
     # Split the verb on any whitespace run, not just a literal space: pasted
     # or dictated text may carry a tab or nonbreaking space after the verb
@@ -270,6 +313,8 @@ def match(
         return Intent("type", text=body)
 
     if verb == "open" and rest:
+        if target := resolve_alias(rest, aliases, is_browser_fn=is_browser):
+            return Intent("open", text=target)
         name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
         name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
         name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
@@ -397,6 +442,8 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         if len(intent.text) > MAX_LINK_CHARS:
             raise InstantError(f"open address exceeds {MAX_LINK_CHARS} characters")
         return ["open " + quote(intent.text)]
+    if k == "line":
+        return [intent.text]
     if k == "click":
         if pointer is None:
             raise InstantError(

@@ -350,8 +350,14 @@ class Brain:
         app_notes=None,
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
+        fast_provider: Provider | None = None,
+        escalation_provider: Provider | None = None,
     ):
         self.provider = provider
+        self.fast_provider = fast_provider
+        self.escalation_provider = escalation_provider
+        self._no_effect_streak = 0
+        self._escalated = False
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
         # no done is judged from, a frame that arrived before the hold.
@@ -1412,7 +1418,15 @@ class Brain:
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)  # not on screen: its kept slot is free
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+            self._no_effect_streak += 1
             self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
+        elif res.no_visible_effect:
+            timing.extra["no_visible_effect"] = True
+            self._no_effect_streak += 1
+        elif cmd.verb in MUTATING:
+            self._no_effect_streak = 0
+        if res.browser_note:
+            self.feedback.append(res.browser_note)
         self._finish_timing(timing)
 
     def _stop_on_refused(self, cmd: Command, why: str) -> None:
@@ -1715,7 +1729,43 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+
+        async def _fast_ax_stream():
+            chunks: list[str] = []
+            test_parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table)
+            has_action = False
+            async for ch in self.fast_provider.stream(messages, images=[], max_tokens=self.cfg.max_tokens):
+                chunks.append(ch)
+                for p in test_parser.feed(ch) if "\n" in ch else ():
+                    if isinstance(p, Command) and p.verb != "inspect":
+                        has_action = True
+            for p in test_parser.flush():
+                if isinstance(p, Command) and p.verb != "inspect":
+                    has_action = True
+            if not has_action:
+                return None
+            return chunks
+
+        fast_chunks = None
+        if turn == 1 and self.fast_provider is not None and table and len(table) > 0 and not self.cfg.guide:
+            try:
+                fast_chunks = await _fast_ax_stream()
+            except Exception:
+                fast_chunks = None
+
+        if fast_chunks is not None:
+            async def _replay_fast():
+                for c in fast_chunks:
+                    yield c
+
+            stream = _replay_fast()
+        elif self.escalation_provider is not None and (self._escalated or self._no_effect_streak >= 2):
+            if not self._escalated:
+                self._escalated = True
+                self.feedback.append("Escalated to stronger reasoning planner after repeated failed/no-effect actions.")
+            stream = self.escalation_provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        else:
+            stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []

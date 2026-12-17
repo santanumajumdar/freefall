@@ -58,6 +58,8 @@ public final class Executor {
     /// App name or bundle id to aim background input at; nil = the app under the point.
     public var targetApp: String?
     public let poster: EventPoster
+    /// Delay before checking AX state after background `pid-events` input.
+    public var verifyDelay: TimeInterval = 0.18
     public let clock: SessionClock
     public private(set) var held = HeldState()
     /// Where the last posted pointer event went, and where the held mouse
@@ -263,6 +265,9 @@ public final class Executor {
             return ExecOutcome(ok: false, error: "bad_command: element commands need an element table", via: "none")
         }
         if case .open(let name) = cmd { return open(name) }
+        if case .shortcut(let name, let input) = cmd { return runShortcut(name: name, input: input) }
+        if case .window(let action) = cmd { return runWindow(action: action) }
+        if case .media(let action) = cmd { return runMedia(action: action) }
         // The picture travels with the wire command; the session calls copyPicture.
         if case .copyRegion = cmd { return copyPicture(nil) }
         var planHeld = held
@@ -443,11 +448,20 @@ public final class Executor {
             }
         case .press(let keys) where keys.count == 1:
             if let out = axPress(keys[0], app: app, planned: planned) { return out }
+        case .scroll(_, _, let dx, let dy):
+            if let p = cursor, let out = axScroll(dx: dx, dy: dy, app: app, at: p, planned: planned) { return out }
         default:
             break
         }
 
         // Fallback: events to the process; the real pointer stays put.
+        let shouldVerify: Bool = {
+            switch cmd {
+            case .click, .double, .type, .press: return true
+            default: return false
+            }
+        }()
+        let beforeSnap = shouldVerify ? axSnapshot(pid: pid) : nil
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
@@ -458,7 +472,31 @@ public final class Executor {
         }
         var observed: [String: String] = ["pid": String(pid)]
         if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
+        if let beforeSnap {
+            if verifyDelay > 0 { Thread.sleep(forTimeInterval: verifyDelay) }
+            let afterSnap = axSnapshot(pid: pid)
+            if beforeSnap == afterSnap {
+                observed["verified"] = "false"
+                observed["effect"] = "no_visible_effect"
+            } else {
+                observed["verified"] = "true"
+            }
+        }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
+    }
+
+    private func axSnapshot(pid: pid_t) -> String {
+        let app = AXNode.application(pid: pid)
+        let focused = app.focused
+        var winTitle = ""
+        if let raw = app.attr(kAXFocusedWindowAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID() {
+            winTitle = AXNode(unsafeBitCast(raw, to: AXUIElement.self)).title
+        }
+        let fRole = focused?.role ?? ""
+        let fTitle = focused?.title ?? ""
+        let fValueLen = focused.flatMap { $0.isSecure ? nil : $0.value?.count } ?? -1
+        let isFront = frontmostPID() == pid ? "1" : "0"
+        return "\(isFront)|\(winTitle)|\(fRole)|\(fTitle)|\(fValueLen)"
     }
 
     /// Press a button-like element, or focus a text element.
@@ -482,6 +520,37 @@ public final class Executor {
             node = n.parent
         }
         return nil
+    }
+
+    /// Background scroll fallback using Accessibility scrollbars when an app
+    /// ignores background `CGEvent` wheel posts (e.g. browsers).
+    func axScroll(dx: Int, dy: Int, app: AXNode, at point: CGPoint, planned: [OSEvent]) -> ExecOutcome? {
+        func findScrollArea(from start: AXNode?) -> AXNode? {
+            var cur = start
+            for _ in 0..<8 {
+                guard let n = cur else { break }
+                if n.role == kAXScrollAreaRole as String { return n }
+                cur = n.parent
+            }
+            return nil
+        }
+        guard let area = findScrollArea(from: app.elementOrDeepest(at: point)) ?? findScrollArea(from: app.focused) else {
+            return nil
+        }
+        let vertical = abs(dy) >= abs(dx)
+        let attrName = vertical ? kAXVerticalScrollBarAttribute : kAXHorizontalScrollBarAttribute
+        let deltaPx = vertical ? dy : dx
+        guard deltaPx != 0,
+              let rawBar = area.attr(attrName), CFGetTypeID(rawBar) == AXUIElementGetTypeID() else { return nil }
+        let bar = AXNode(unsafeBitCast(rawBar, to: AXUIElement.self))
+        guard bar.isSettable(kAXValueAttribute), let cur = (bar.attr(kAXValueAttribute) as? NSNumber)?.doubleValue else {
+            return nil
+        }
+        let step = min(0.45, max(0.08, Double(abs(deltaPx)) / 1200.0))
+        let next = min(1.0, max(0.0, cur + (deltaPx > 0 ? step : -step)))
+        guard next != cur, bar.set(kAXValueAttribute, NSNumber(value: next)) else { return nil }
+        return ExecOutcome(ok: true, via: "ax-scroll", postedAt: clock.now(),
+                           observed: ["scroll": String(format: "%.2f", next)], planned: planned, cursor: point)
     }
 
     /// Testable seam for `axType`: wraps the AX attributes of one focused text field.
@@ -841,6 +910,155 @@ public final class Executor {
     public var runningPID: (String) -> pid_t? = { path in
         let url = URL(fileURLWithPath: path).standardizedFileURL
         return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url }?.processIdentifier
+    }
+
+    /// Run an Apple Shortcut cleanly via `/usr/bin/shortcuts run` (no shell).
+    public var shortcutsRunner: (String, String?) -> (ok: Bool, error: String?) = { name, input in
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
+        var args = ["run", name]
+        var tempURL: URL?
+        if let input {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("freefall-shortcut-\(UUID().uuidString).txt")
+            do {
+                try input.write(to: url, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                args += ["--input-path", url.path]
+                tempURL = url
+            } catch {
+                return (false, "shortcut_input_failed")
+            }
+        }
+        defer { if let tempURL { try? FileManager.default.removeItem(at: tempURL) } }
+        proc.arguments = args
+        proc.standardOutput = FileHandle.nullDevice
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+        do { try proc.run() } catch { return (false, "shortcuts_unavailable") }
+        let deadline = Date().addingTimeInterval(15)
+        while proc.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+        if proc.isRunning {
+            proc.terminate()
+            return (false, "shortcut_timed_out")
+        }
+        guard proc.terminationStatus == 0 else { return (false, "shortcut_failed") }
+        return (true, nil)
+    }
+
+    public func runShortcut(name: String, input: String?) -> ExecOutcome {
+        func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
+        if mode == .guide { return fail(Self.guideRefusal) }
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count <= 120, !clean.contains("/"),
+              !clean.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            return fail("bad_command: invalid shortcut name")
+        }
+        if mode == .dryRun {
+            return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["shortcut": clean])
+        }
+        let t = clock.now()
+        let res = shortcutsRunner(clean, input)
+        guard res.ok else { return fail(res.error ?? "shortcut_failed") }
+        return ExecOutcome(ok: true, via: "shortcuts", postedAt: t, observed: ["shortcut": clean])
+    }
+
+    public var windowRunner: (String, pid_t?) -> (ok: Bool, error: String?) = { action, targetPID in
+        guard let pid = targetPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+            return (false, "no_target_app")
+        }
+        let app = AXNode.application(pid: pid)
+        guard let win = app.allWindows.first else { return (false, "no_window") }
+        if action == "minimize" {
+            let ok = win.set(kAXMinimizedAttribute, kCFBooleanTrue)
+            return ok ? (true, nil) : (false, "window_ax_failed")
+        }
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        guard let vf = screen?.visibleFrame, let primaryH = NSScreen.screens.first?.frame.height else {
+            return (false, "no_screen")
+        }
+        // Convert Cocoa bottom-left visibleFrame to Quartz top-left coordinates.
+        let topY = primaryH - vf.maxY
+        let targetRect: CGRect
+        switch action {
+        case "left":
+            targetRect = CGRect(x: vf.minX, y: topY, width: vf.width / 2, height: vf.height)
+        case "right":
+            targetRect = CGRect(x: vf.minX + vf.width / 2, y: topY, width: vf.width / 2, height: vf.height)
+        case "maximize":
+            targetRect = CGRect(x: vf.minX, y: topY, width: vf.width, height: vf.height)
+        case "center":
+            let w = min(vf.width * 0.72, 1100), h = min(vf.height * 0.8, 780)
+            targetRect = CGRect(x: vf.minX + (vf.width - w) / 2, y: topY + (vf.height - h) / 2, width: w, height: h)
+        default:
+            return (false, "bad_window_action")
+        }
+        var pt = targetRect.origin
+        var sz = targetRect.size
+        guard let posVal = AXValueCreate(.cgPoint, &pt), let sizeVal = AXValueCreate(.cgSize, &sz) else {
+            return (false, "ax_value_failed")
+        }
+        let pOk = win.set(kAXPositionAttribute, posVal)
+        let sOk = win.set(kAXSizeAttribute, sizeVal)
+        return (pOk || sOk) ? (true, nil) : (false, "window_ax_failed")
+    }
+
+    public func runWindow(action: String) -> ExecOutcome {
+        func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
+        if mode == .guide { return fail(Self.guideRefusal) }
+        if mode == .dryRun { return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["window": action]) }
+        let pid = targetApp.flatMap { Apps.find($0)?.processIdentifier } ?? lastPID
+        let t = clock.now()
+        let res = windowRunner(action, pid)
+        guard res.ok else { return fail(res.error ?? "window_failed") }
+        return ExecOutcome(ok: true, via: "ax-window", postedAt: t, observed: ["window": action])
+    }
+
+    public var mediaRunner: (String) -> (ok: Bool, error: String?) = { action in
+        if action == "volume_up" || action == "volume_down" || action == "mute" {
+            let script: String
+            switch action {
+            case "volume_up":
+                script = "set o to output volume of (get volume settings)\nset volume output volume (o + 10)"
+            case "volume_down":
+                script = "set o to output volume of (get volume settings)\nset volume output volume (o - 10)"
+            default:
+                script = "set m to output muted of (get volume settings)\nset volume output muted (not m)"
+            }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", script]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            do { try proc.run(); proc.waitUntilExit() } catch { return (false, "media_failed") }
+            return proc.terminationStatus == 0 ? (true, nil) : (false, "media_failed")
+        }
+        let keyCode: Int32
+        switch action {
+        case "play_pause": keyCode = 16  // NX_KEYTYPE_PLAY
+        case "next": keyCode = 17        // NX_KEYTYPE_NEXT
+        case "previous": keyCode = 18    // NX_KEYTYPE_PREVIOUS
+        default: return (false, "bad_media_action")
+        }
+        for down in [true, false] {
+            let flags = NSEvent.ModifierFlags(rawValue: down ? 0xa00 : 0xb00)
+            let data1 = Int((keyCode << 16) | ((down ? 0xa : 0xb) << 8))
+            if let ev = NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: flags,
+                                           timestamp: 0, windowNumber: 0, context: nil, subtype: 8,
+                                           data1: data1, data2: -1)?.cgEvent {
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        return (true, nil)
+    }
+
+    public func runMedia(action: String) -> ExecOutcome {
+        func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
+        if mode == .guide { return fail(Self.guideRefusal) }
+        if mode == .dryRun { return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["media": action]) }
+        let t = clock.now()
+        let res = mediaRunner(action)
+        guard res.ok else { return fail(res.error ?? "media_failed") }
+        return ExecOutcome(ok: true, via: "media-key", postedAt: t, observed: ["media": action])
     }
 
     // MARK: element commands (press #N, type #N "...", focus #N)

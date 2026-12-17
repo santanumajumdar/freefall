@@ -18,6 +18,7 @@ import secrets
 import struct
 import sys
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
@@ -85,6 +86,7 @@ class Hub:
         # before it gets "unknown task", not a newer task (public #1039).
         self.task_ids = functools.partial(next, itertools.count(1))
         self._nonces = set()  # owner nonces already used: a proof is good once
+        self.trigger_scheduler = None
 
     @property
     def owner_only(self) -> bool:
@@ -112,6 +114,7 @@ class Hub:
             await ws.close(1008, "expected /v1/session")
             return
         s = Session(self.cfg, ws, task_ids=self.task_ids)
+        s.trigger_scheduler = self.trigger_scheduler
         try:
             async with asyncio.timeout(10):
                 raw = await ws.recv()
@@ -250,12 +253,47 @@ def ws_logger() -> logging.Logger:
 
 
 async def serve(host, port, cfg):
+    from ..browser_bridge import BrowserBridge, load_or_create_token
+    from ..tasks.triggers import TriggerScheduler, TriggerStore, default_triggers_path
+
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
-        if sys.platform == "win32":
-            control = await _start_windows_control(hub, path)
-        else:
-            control = await asyncio.start_unix_server(hub.control, path)
-        async with control:
-            await asyncio.Future()
+    bridge = None
+    scheduler = None
+    if getattr(cfg, "browser_bridge", False) and getattr(cfg, "data_dir", "") and BrowserBridge.shared is None:
+        try:
+            tok = load_or_create_token(cfg.data_dir)
+            bridge = await BrowserBridge(tok, port=getattr(cfg, "browser_bridge_port", 8766)).start()
+        except OSError:
+            bridge = None
+    if getattr(cfg, "data_dir", ""):
+        async def _on_trigger(rule, detail: str) -> None:
+            targets = list(hub.sessions)
+            if len(targets) != 1:
+                return
+            sess = targets[0]
+            if sess.mode == "guide" or sess.turn_busy():
+                await sess.emit("say", text=f"{detail}: {rule.action}"[:240])
+                if sess.live is not None:
+                    with suppress(Exception):
+                        await sess.live.backend.send_text(f"[Freefall trigger] {detail}: {rule.action}"[:400])
+                return
+            with suppress(Exception):
+                await sess.start(rule.action, user=False)
+
+        scheduler = TriggerScheduler(TriggerStore(default_triggers_path(cfg.data_dir)), _on_trigger)
+        hub.trigger_scheduler = scheduler
+        scheduler.start()
+    try:
+        async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+            if sys.platform == "win32":
+                control = await _start_windows_control(hub, path)
+            else:
+                control = await asyncio.start_unix_server(hub.control, path)
+            async with control:
+                await asyncio.Future()
+    finally:
+        if scheduler is not None:
+            await scheduler.stop()
+        if bridge is not None:
+            await bridge.stop()

@@ -1137,4 +1137,33 @@ import Testing
         let out = ex.axType("hello", field: okField, planned: [])
         #expect(out?.ok == true && out?.via == "ax-value")
     }
+
+    @Test func shortcutHonoursModeAndRunner() {
+        let dry = Executor(mode: .dryRun)
+        let dryOut = dry.execute(.shortcut(name: "Morning", input: nil), mapping: nil)
+        #expect(dryOut.ok && dryOut.via == "dry-run")
+
+        let guide = Executor(mode: .guide)
+        let guideOut = guide.execute(.shortcut(name: "Morning", input: nil), mapping: nil)
+        #expect(!guideOut.ok && guideOut.error == Executor.guideRefusal)
+
+        let bg = Executor(mode: .background)
+        var captured: (String, String?)?
+        bg.shortcutsRunner = { name, input in captured = (name, input); return (true, nil) }
+        let bgOut = bg.execute(.shortcut(name: "Morning", input: "hi"), mapping: nil)
+        #expect(bgOut.ok && bgOut.via == "shortcuts")
+        #expect(captured?.0 == "Morning" && captured?.1 == "hi")
+    }
+
+    @Test func takeoverPillStateResetsOnClearAndWorking() {
+        let model = BuddyModel()
+        #expect(model.takeoverAvailable == false)
+        model.takeoverAvailable = true
+        model.clearInk()
+        #expect(model.takeoverAvailable == false)
+
+        model.takeoverAvailable = true
+        model.set(state: .working)
+        #expect(model.takeoverAvailable == false)
+    }
 }
